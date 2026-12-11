@@ -77,12 +77,12 @@ class Runtime:
         if self.root.is_symlink() or (os.name == 'posix' and self.root.stat().st_mode & 0o077):
             raise ValueError('HUKS store must be a private directory')
         self.lib = C.CDLL(str(Path(library).resolve()))
-        self.lib.carlink_abi_size.argtypes = [C.c_char_p]
-        self.lib.carlink_abi_size.restype = C.c_size_t
+        self.lib.hellocar_abi_size.argtypes = [C.c_char_p]
+        self.lib.hellocar_abi_size.restype = C.c_size_t
         for name, struct in [('session_identity', Identity), ('hc_call_back', Callbacks),
                              ('operation_parameter', Parameters), ('hc_pin', Pin),
                              ('hc_session_key', Key), ('uint8_buff', Buffer)]:
-            if self.lib.carlink_abi_size(name.encode()) != C.sizeof(struct):
+            if self.lib.hellocar_abi_size(name.encode()) != C.sizeof(struct):
                 raise RuntimeError('incompatible HiChain ABI: ' + name)
         self.file_callbacks = Files(Read(self.read), Write(self.write), FileSize(self.size))
         self.udid_bytes = hashlib.sha256(device_id.encode('utf-8')).digest()

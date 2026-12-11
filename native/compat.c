@@ -41,7 +41,7 @@ int ED25519_verify(const uint8_t *message, size_t length,
     return ok;
 }
 
-size_t carlink_abi_size(const char *name)
+size_t hellocar_abi_size(const char *name)
 {
 #define ABI_SIZE(type) if (!strcmp(name, #type)) return sizeof(struct type)
     ABI_SIZE(session_identity);

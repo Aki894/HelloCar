@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded Linux CL socket recorder; no identity/PIN/authentication capture."""
+"""Bounded HelloCar media socket recorder."""
 import argparse
 import errno
 import json
@@ -102,6 +102,10 @@ def record(peer, video, audio, deadline, maximum, counts):
             if flags or payload:
                 raise ValueError('invalid video fence')
             wait_key = True
+        elif kind == 8:
+            if flags or payload:
+                raise ValueError('invalid return-to-car request')
+            # A UI would switch views here. The recorder keeps consuming media.
         elif kind == 2:
             if flags > 1:
                 raise ValueError('invalid video flags')

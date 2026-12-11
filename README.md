@@ -62,11 +62,11 @@ On Debian-based systems:
 sudo apt-get install bluez network-manager libdbus-1-3 iproute2 iw ffmpeg python3
 sha256sum -c SHA256SUMS
 sudo install -d -m 700 /var/lib/hellocar /run/hellocar
-sudo python3 tools/identity.py init
+sudo bin/hellocar identity-init
 sudo python3 tools/identity.py show-pin
 ```
 
-`init` creates a private identity and PIN once. Repeating it preserves the existing identity. Keep the identity and authentication store across upgrades.
+`identity-init` creates a private identity and PIN once. Repeating it preserves the existing identity. Keep the identity and authentication store across upgrades.
 
 Start the recording example in one terminal. It acts as the local media consumer:
 
@@ -81,7 +81,7 @@ In another terminal, start the receiver. Replace `wlan0` with the interface to u
 sudo bin/hellocar run --network-interface wlan0 --pair 120
 ```
 
-Enable Bluetooth and Wi-Fi on the phone, select **HelloCar** when HiCar discovers it, and enter the PIN shown by `show-pin`. The example saves `video.h264` and `audio.s16le`, with a default limit of 120 seconds or 64 MiB. It records media rather than displaying or playing it.
+Enable Bluetooth and Wi-Fi on the phone, select **HelloCar** when HiCar discovers it, and enter the PIN shown by `show-pin`. The example saves `video.h264` and `audio.s16le`, with the command above limiting capture to 120 seconds or 64 MiB. It records media rather than displaying or playing it.
 
 To connect to a previously paired phone by its Bluetooth address:
 
@@ -97,8 +97,8 @@ For most applications, run HelloCar as a **separate process** and implement a co
 
 1. Listen on a private Unix stream socket before starting the receiver.
 2. Receive configuration, session events, H.264 access units and PCM audio.
-3. Send touch and key feedback over the same socket.
-4. Handle disconnects, audio generations and keyframe recovery in your renderer/player.
+3. Send touch, key and display resume feedback over the same socket.
+4. Handle return-to-car requests, disconnects, audio generations and keyframe recovery in your renderer/player.
 
 The default socket is `/run/hellocar/media.sock`; set `--live-socket` to change it. HelloCar connects as the **client**. The [recording example](examples/record_media.py) shows the consumer side and bounded media handling.
 

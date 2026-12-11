@@ -42,6 +42,18 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(audio, b'abcd')
         self.assertEqual(counts['video_frames'], 3)
 
+    def test_return_to_car_keeps_recording_and_resume_fences_video(self):
+        data = frame(1, struct.pack('<III', 800, 480, 30)) + frame(4, flags=1)
+        data += frame(2, b'idr', 1) + frame(5, b'\x01', flags=3) + frame(8)
+        data += frame(2, b'p') + frame(3, b'call', flags=3)
+        data += frame(6) + frame(2, b'stale') + frame(2, b'new-idr', 1)
+        video, audio, _counts = self.consume(data)
+        self.assertEqual(video, b'idrpnew-idr')
+        self.assertEqual(audio, b'call')
+        for invalid in (frame(8, flags=1), frame(8, b'extra')):
+            with self.assertRaisesRegex(ValueError, 'invalid return-to-car request'):
+                self.consume(invalid)
+
     def test_total_limit_and_malformed_record(self):
         data = frame(1, struct.pack('<III', 800, 480, 30))+frame(4, flags=1)
         data += frame(2, b'12345', 1)+frame(2, b'67890')

@@ -86,7 +86,7 @@ impl Runtime {
         let crypto=Crypto::load()?;let seed=crypto.sha256(hardware_seed.as_bytes())?;
         let l=unsafe{Library::new(library)}.map_err(|_|"cannot load HiChain library")?;
         unsafe{
-            let size:libloading::Symbol<unsafe extern "C" fn(*const c_char)->usize>=l.get(b"carlink_abi_size\0").map_err(|_|"missing ABI size guard")?;
+            let size:libloading::Symbol<unsafe extern "C" fn(*const c_char)->usize>=l.get(b"hellocar_abi_size\0").map_err(|_|"missing ABI size guard")?;
             for (name,n) in [(b"session_identity\0".as_slice(),std::mem::size_of::<Identity>()),
                 (b"hc_call_back\0",std::mem::size_of::<Callbacks>()),(b"operation_parameter\0",std::mem::size_of::<Parameters>()),
                 (b"hc_pin\0",std::mem::size_of::<Blob<16>>()),(b"hc_session_key\0",std::mem::size_of::<Blob<128>>()),(b"uint8_buff\0",std::mem::size_of::<Buffer>())]{

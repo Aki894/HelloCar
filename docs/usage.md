@@ -14,11 +14,11 @@ The examples use root for system D-Bus and network management. An unprivileged d
 
 ```sh
 sudo install -d -m 700 /var/lib/hellocar /run/hellocar
-sudo python3 tools/identity.py init
+sudo bin/hellocar identity-init
 sudo python3 tools/identity.py show-pin
 ```
 
-The default identity is `/var/lib/hellocar/identity.json`; the authentication store is `/var/lib/hellocar/keys`. `init` preserves an existing identity and PIN. Runtime startup reads this file rather than generating a new PIN for each discovery window.
+The default identity is `/var/lib/hellocar/identity.json`; the authentication store is `/var/lib/hellocar/keys`. `identity-init` atomically creates a private identity and preserves an existing identity and PIN. Pass `--identity PATH` and `--name NAME` for a custom absolute path and device name. The default name is `HelloCar`. New identities require a private parent directory owned by the provisioning user. Run this command before starting the receiver. Use `tools/identity.py show-pin` to read the PIN.
 
 To change the PIN explicitly, `set-pin` reads six ASCII digits from standard input. In Bash:
 
@@ -45,12 +45,13 @@ Re-pair the phone after changing the PIN. Preserve the identity and key store to
 | `--live-socket PATH` | Consumer socket; default `/run/hellocar/media.sock` |
 | `--adapter PATH` | BlueZ adapter; default `/org/bluez/hci0` |
 | `--duration 300` | Run for this many seconds; 0 runs until stopped |
+| `--managed-handoff` | Enable a supervised radio handoff via SIGUSR1 |
 
 Provide `--pair` or `--peer`. One receiver process owns one active phone session. Application-level device selection and arbitration belong to the integrating application.
 
 The packaged `bin/hellocar` launcher selects the adjacent native library and runtime dependencies. Preserve its `bin/`, `libexec/` and `lib/` layout. When running a bare executable, set `--auth-library` or `HELLOCAR_AUTH_LIBRARY` appropriately.
 
-`codec` and the worker commands are development/internal interfaces. Start normal sessions with `run`. Stop with Ctrl+C or SIGTERM; the receiver closes workers, unregisters its Bluetooth services and restores managed network state.
+`codec` and the worker commands are development/internal interfaces. Start normal sessions with `run`. Ctrl+C and SIGTERM stop the workers, unregister Bluetooth services and restore the previous Wi-Fi connection. A supervisor that starts the receiver with `--managed-handoff` can signal SIGUSR1 after the receiver is ready. This unregisters Bluetooth services and removes the temporary access point while leaving the previous Wi-Fi profile disconnected for the next radio owner.
 
 ## Troubleshooting
 

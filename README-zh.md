@@ -62,11 +62,11 @@ Debian 系统可安装以下服务和工具：
 sudo apt-get install bluez network-manager libdbus-1-3 iproute2 iw ffmpeg python3
 sha256sum -c SHA256SUMS
 sudo install -d -m 700 /var/lib/hellocar /run/hellocar
-sudo python3 tools/identity.py init
+sudo bin/hellocar identity-init
 sudo python3 tools/identity.py show-pin
 ```
 
-`init` 首次创建私有身份和 PIN，重复执行会保留已有身份。升级时保留身份文件和认证存储目录。
+`identity-init` 首次创建私有身份和 PIN，重复执行会保留已有身份。升级时保留身份文件和认证存储目录。
 
 在一个终端启动录制示例，作为本地媒体消费者：
 
@@ -81,7 +81,7 @@ sudo python3 examples/record_media.py \
 sudo bin/hellocar run --network-interface wlan0 --pair 120
 ```
 
-打开手机蓝牙和 Wi-Fi，在 HiCar 发现设备后选择 **HelloCar**，输入 `show-pin` 显示的 PIN。示例保存 `video.h264` 和 `audio.s16le`，默认最多录制 120 秒或 64 MiB；它用于录制媒体，显示和播放由接入方实现。
+打开手机蓝牙和 Wi-Fi，在 HiCar 发现设备后选择 **HelloCar**，输入 `show-pin` 显示的 PIN。示例保存 `video.h264` 和 `audio.s16le`，上述命令最多录制 120 秒或 64 MiB；它用于录制媒体，显示和播放由接入方实现。
 
 已配对手机可按蓝牙地址连接：
 
@@ -97,8 +97,8 @@ sudo bin/hellocar run --network-interface wlan0 --peer AA:BB:CC:DD:EE:FF
 
 1. 启动接收端前，先监听私有 Unix stream socket。
 2. 接收配置、会话事件、H.264 访问单元和 PCM 音频。
-3. 通过同一 socket 回传触摸和按键。
-4. 在渲染和播放端处理断开、音频代次及关键帧恢复。
+3. 通过同一 socket 回传触摸、按键和投屏恢复请求。
+4. 在渲染和播放端处理返回本地界面请求、断开、音频代次和关键帧恢复。
 
 默认 socket 是 `/run/hellocar/media.sock`，可通过 `--live-socket` 修改。HelloCar 是主动连接的**客户端**。[录制示例](examples/record_media.py)展示了消费者及有界媒体处理。
 

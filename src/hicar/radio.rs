@@ -19,6 +19,7 @@ struct Config{
     #[serde(default)]pair_seconds:u64,#[serde(default="channel")]channel:u16,
     #[serde(default="power")]tx_power:i16,#[serde(default)]interface:Option<String>,
     #[serde(default="yes")]network:bool,#[serde(default="yes")]manage_controller:bool,
+    #[serde(default)]managed_handoff:bool,
 }
 fn mac(value:&str)->Result<String>{
     let fields:Vec<_>=value.split(':').collect();
@@ -59,9 +60,9 @@ fn hotspot_ipv4_ready(addresses:&Value,interface:&str)->bool{
         &&link["addr_info"].as_array().is_some_and(|addresses|addresses.iter().any(|address|
             address["family"]=="inet"&&address["local"]=="192.168.49.1"&&address["prefixlen"]==24))))
 }
-struct Selection{prefix:String,selected:Option<String>,excluded:BTreeSet<String>,deadline:Option<u64>}
+struct Selection{prefix:String,selected:Option<String>,excluded:BTreeSet<String>,deadline:Option<u64>,ble_active:bool,ble_candidate:Option<String>}
 impl Selection{
-    fn new(c:&Config)->Result<Self>{Ok(Self{prefix:format!("{}/dev_",c.adapter),selected:c.peer.as_ref().map(|p|mac(p).map(|p|format!("{}/dev_{}",c.adapter,p.replace(':',"_")))).transpose()?,excluded:c.exclude_peers.iter().map(|p|mac(p)).collect::<Result<_>>()?,deadline:None})}
+    fn new(c:&Config)->Result<Self>{Ok(Self{prefix:format!("{}/dev_",c.adapter),selected:c.peer.as_ref().map(|p|mac(p).map(|p|format!("{}/dev_{}",c.adapter,p.replace(':',"_")))).transpose()?,excluded:c.exclude_peers.iter().map(|p|mac(p)).collect::<Result<_>>()?,deadline:None,ble_active:false,ble_candidate:None})}
     fn address(&self,path:&str)->Option<String>{let p=path.strip_prefix(&self.prefix)?;if !p.bytes().all(|b|b.is_ascii_digit()||(b'A'..=b'F').contains(&b)||b==b'_'){return None;}mac(&p.replace('_',":")).ok()}
     fn allows(&mut self,path:&str,select:bool,now:u64)->bool{
         let Some(address)=self.address(path)else{return false;};
@@ -69,7 +70,43 @@ impl Selection{
         if self.excluded.contains(&address)||self.deadline.is_none_or(|d|now>=d){return false;}
         if select{self.selected=Some(path.into());}true
     }
+    // HiCar can pair its LE transport under an RPA unrelated to its BR/EDR
+    // address. Allow one LE Agent1 candidate while authenticated projection
+    // stays active; never change RFCOMM selection or save an
+    // unverified BR/EDR-to-LE identity association.
+    fn ble_window(&mut self,active:bool){
+        let active=active&&self.selected.is_some();
+        if active!=self.ble_active{
+            self.ble_active=active;
+            self.ble_candidate=None;
+        }
+    }
+    fn pending_ble_rpa(&self,path:&str)->bool{
+        let Some(address)=self.address(path)else{return false;};
+        let Some(first)=address.get(..2).and_then(|v|u8::from_str_radix(v,16).ok())else{return false;};
+        self.selected.as_deref().is_some_and(|selected|selected!=path)
+            &&self.ble_active
+            &&self.ble_candidate.as_deref().is_none_or(|candidate|candidate==path)
+            &&!self.excluded.contains(&address)
+            // BLE random-address most-significant bits 01 identify an RPA.
+            &&(first&0xc0)==0x40
+    }
+    fn accept_ble_rpa(&mut self,path:&str)->bool{
+        if !self.pending_ble_rpa(path){return false;}
+        if self.ble_candidate.is_none(){self.ble_candidate=Some(path.into());}
+        true
+    }
 }
+/// A negotiated business endpoint belongs to the live selected control peer.
+/// A saved reconnect hint is not authorization for a newly accepted phone.
+fn business_allowed(slots:&BTreeSet<(String,String)>,selected:&str)->bool{
+    slots.contains(&("control".into(),selected.into()))
+}
+fn reconnect_failure(error:&str)->&'static str{match error{
+    "SDP discovery timed out"=>"sdp_timeout","SDP discovery failed"=>"sdp_failed",
+    "SDP must contain one FE35 RFCOMM service"=>"sdp_service","SDP output failed"=>"sdp_output",
+    _=>"sdp_error",
+}}
 fn normalized_ip(ip:IpAddr)->IpAddr{match ip{IpAddr::V6(v)=>v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v)),_=>ip}}
 fn proc_ip(raw:&str)->Option<IpAddr>{
     if raw.len()!=8&&raw.len()!=32{return None;}let mut bytes=vec![];
@@ -168,6 +205,25 @@ fn read_arg(api:&Api,iter:&mut Iter,depth:usize)->Result<Arg>{unsafe{
     }
 }}
 fn args(api:&Api,m:Msg)->Result<Vec<Arg>>{let mut iter=Iter::new();if unsafe{(api.iter_init)(m,&mut iter)}==0{return Ok(vec![]);}let mut out=vec![];loop{if out.len()>=32{return Err("too many D-Bus arguments".into());}out.push(read_arg(api,&mut iter,0)?);if unsafe{(api.next)(&mut iter)}==0{break;}}Ok(out)}
+// Agent1 may see the LE privacy address before BlueZ has learned the peer's
+// IRK. Check the real Device1 transport and connection properties, not just
+// a syntactically random MAC. This is an admission gate, not identity proof.
+fn connected_ble_rpa_properties(values:&[Arg],address:&str)->bool{
+    let Some(Arg::Array(_,rows))=values.first()else{return false;};
+    let (mut address_ok,mut random,mut connected,mut blocked)=(false,false,false,false);
+    for row in rows{
+        if let Arg::Entry(v)=row{
+            match v.first().and_then(Arg::text){
+                Some("Address")=>address_ok=v.get(1).and_then(Arg::text).is_some_and(|a|a.eq_ignore_ascii_case(address)),
+                Some("AddressType")=>random=v.get(1).and_then(Arg::text)==Some("random"),
+                Some("Connected")=>connected=v.get(1).and_then(Arg::boolean)==Some(true),
+                Some("Blocked")=>blocked=v.get(1).and_then(Arg::boolean)==Some(true),
+                _=>{},
+            }
+        }
+    }
+    address_ok&&random&&connected&&!blocked
+}
 struct Message<'a>{api:&'a Api,raw:Msg}impl Drop for Message<'_>{fn drop(&mut self){unsafe{(self.api.unref)(self.raw);}}}
 struct Bus{api:Api,connection:Conn,bluez:String,nm:String}
 impl Drop for Bus{fn drop(&mut self){unsafe{(self.api.connection_close)(self.connection);(self.api.connection_unref)(self.connection);}}}
@@ -244,10 +300,22 @@ impl State{
         }
         if interface=="org.bluez.Agent1"&&object==format!("{ROOT}/agent"){
             if member=="Release"||member=="Cancel"{return bus.reply(m,vec![]);}
-            let allowed=a.first().and_then(Arg::text).is_some_and(|p|self.selection.allows(p,false,self.origin.elapsed().as_millis() as u64));
-            if !allowed||self.closing{return bus.reject(m,"org.bluez.Error.Rejected");}
-            if member=="RequestConfirmation"||member=="RequestAuthorization"{return bus.reply(m,vec![]);}
-            if member=="AuthorizeService"&&a.get(1).and_then(Arg::text).is_some_and(|s|[FE35,FE36].contains(&s.to_ascii_lowercase().as_str())){return bus.reply(m,vec![]);}
+            if self.closing{return bus.reject(m,"org.bluez.Error.Rejected");}
+            let device=a.first().and_then(Arg::text);
+            let now=self.origin.elapsed().as_millis() as u64;
+            let selected=device.is_some_and(|p|self.selection.allows(p,false,now));
+            if member=="RequestConfirmation"||member=="RequestAuthorization"{
+                if selected{return bus.reply(m,vec![]);}
+                if let Some(path)=device.filter(|p|self.selection.pending_ble_rpa(p)){
+                    let address=self.selection.address(path).ok_or("invalid BLE pairing address")?;
+                    // Only BlueZ's actual connected LE-random Device1 is eligible.
+                    // Its RPA is never granted RFCOMM/profile access as a peer.
+                    let props=bus.call(self,ipc,"org.bluez",path,PROPERTIES,"GetAll",vec![text("org.bluez.Device1")],Duration::from_secs(1)).ok();
+                    if props.as_ref().is_some_and(|v|connected_ble_rpa_properties(v,&address))
+                        &&self.selection.accept_ble_rpa(path){return bus.reply(m,vec![]);}
+                }
+            }
+            if selected&&member=="AuthorizeService"&&a.get(1).and_then(Arg::text).is_some_and(|s|[FE35,FE36].contains(&s.to_ascii_lowercase().as_str())){return bus.reply(m,vec![]);}
             return bus.reject(m,"org.bluez.Error.Rejected");
         }
         if interface=="org.bluez.LEAdvertisement1"&&member=="Release"{self.stopped=true;return bus.reply(m,vec![]);}
@@ -404,8 +472,8 @@ impl Radio{
             let peer=query.peer.clone();let allowed=!self.projection_active&&self.state.slots.is_empty()&&self.state.selection.allows(&peer,false,self.state.origin.elapsed().as_millis() as u64);
             if !allowed{self.sdp_query=None;return Ok(());}
             match query.poll(){Ok(None)=>{},Ok(Some(port))=>{self.sdp_query=None;let address=self.state.selection.address(&peer).ok_or("invalid reconnect peer")?;
-                match rfcomm_socket(&address,port){Ok(fd)=>self.control_connect=Some((fd,Instant::now(),peer)),Err(_)=>{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false}),None);}}
-            },Err(_)=>{self.sdp_query=None;let _=self.ipc.send(&json!({"event":"reconnect-result","success":false}),None);}}
+                match rfcomm_socket(&address,port){Ok(fd)=>self.control_connect=Some((fd,Instant::now(),peer)),Err(_)=>{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"rfcomm_connect"}),None);}}
+            },Err(error)=>{self.sdp_query=None;let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":reconnect_failure(&error)}),None);}}
         }
         if let Some((fd,started,peer))=self.control_connect.as_ref(){
             if self.projection_active||!self.state.slots.is_empty()||!self.state.selection.allows(peer,false,self.state.origin.elapsed().as_millis() as u64){self.control_connect=None;return Ok(());}
@@ -413,32 +481,40 @@ impl Radio{
                 if ready&&self.state.selection.allows(&peer,true,self.state.origin.elapsed().as_millis() as u64){let address=self.state.selection.address(&peer).ok_or("invalid reconnect peer")?;
                     self.ipc.send(&json!({"event":"rfcomm","stream":"control","device":peer,"address":address,"initiator":true}),Some(fd.as_raw_fd()))?;self.state.slots.insert(("control".into(),peer));
                     let _=self.ipc.send(&json!({"event":"reconnect-result","success":true}),None);
-                }else{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false}),None);}
+                }else{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"rfcomm_timeout"}),None);}
             }
         }Ok(())
     }
     fn open_business(&mut self,port:u16)->Result<()>{
-        if !self.reconnect_allowed||self.projection_active||self.business_connect.is_some()||!(1..=30).contains(&port){return Err("outgoing business connection unavailable".into());}
-        let selected=self.state.selection.selected.as_deref().ok_or("selected peer missing")?;if self.state.wake_peer.as_deref()!=Some(selected){return Err("outgoing business peer no longer selected".into());}let peer=self.state.selection.address(selected).ok_or("invalid selected peer")?;
+        if self.projection_active||self.business_connect.is_some()||!(1..=30).contains(&port){return Err("outgoing business connection unavailable".into());}
+        let selected=self.state.selection.selected.as_deref().ok_or("selected peer missing")?;
+        if !business_allowed(&self.state.slots,selected){return Err("outgoing business peer is not connected".into());}
+        let peer=self.state.selection.address(selected).ok_or("invalid selected peer")?;
         if self.state.slots.iter().any(|(stream,_)|stream=="business"){return Err("business connection already present".into());}
         self.business_connect=Some((rfcomm_socket(&peer,port)?,Instant::now()));Ok(())
     }
     fn poll_business(&mut self)->Result<()>{
         let Some((fd,started))=self.business_connect.as_ref()else{return Ok(());};let Some(ready)=rfcomm_ready(fd,*started)else{return Ok(());};
-        let (fd,_)=self.business_connect.take().unwrap();if !ready{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false}),None);return Ok(());}
+        let (fd,_)=self.business_connect.take().unwrap();if !ready{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"business_connect"}),None);return Ok(());}
         let device=self.state.selection.selected.clone().ok_or("selected peer missing")?;let address=self.state.selection.address(&device).ok_or("invalid selected peer")?;
         self.ipc.send(&json!({"event":"rfcomm","stream":"business","device":device,"address":address,"initiator":true}),Some(fd.as_raw_fd()))?;
         self.state.slots.insert(("business".into(),device));Ok(())
     }
     fn index(&self)->Result<u16>{self.c.adapter.rsplit("hci").next().ok_or("invalid adapter")?.parse().map_err(|_|"invalid adapter index".into())}
     fn setting(&self,opcode:u16,mask:u32,enabled:bool,timeout:Duration)->Result<()>{let result=mgmt(self.index()?,opcode,&[u8::from(enabled)],timeout)?;if result.len()<4||(u32::from_le_bytes(result[..4].try_into().unwrap())&mask!=0)!=enabled{return Err("controller setting not applied".into());}Ok(())}
-    fn cleanup(&mut self){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;
+    fn cleanup(&mut self,handoff:bool){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;
         let registrations=[(self.advertisement,self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","UnregisterAdvertisement",format!("{ROOT}/advertisement")),(self.profile,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/profile")),(self.business,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/business")),(self.agent,"/org/bluez".into(),"org.bluez.AgentManager1","UnregisterAgent",format!("{ROOT}/agent"))];
         self.advertisement=false;self.profile=false;self.business=false;self.agent=false;self.activated=false;
         for (active,p,i,m,arg) in registrations{if active{let _=self.call("org.bluez",&p,i,m,vec![path(&arg)],Duration::from_millis(500));}}
         if self.restore_bondable{self.restore_bondable=false;let _=self.setting(9,16,false,Duration::from_millis(500));}if self.restore_connectable{self.restore_connectable=false;let _=self.setting(7,2,false,Duration::from_millis(500));}
+        let previous=self.previous.take();let device=self.device.take();
+        if handoff{if let Some(device)=&device{
+            // A user-requested disconnect also prevents NM from automatically
+            // racing the next receiver by reviving a previous uplink profile.
+            let _=self.call("org.freedesktop.NetworkManager",device,"org.freedesktop.NetworkManager.Device","Disconnect",vec![],Duration::from_secs(1));
+        }}
         if let Some(c)=self.connection.take(){let _=self.call("org.freedesktop.NetworkManager",&c,"org.freedesktop.NetworkManager.Settings.Connection","Delete",vec![],Duration::from_secs(1));}
-        if let (Some(previous),Some(device))=(self.previous.take(),self.device.take()){let _=self.call("org.freedesktop.NetworkManager","/org/freedesktop/NetworkManager","org.freedesktop.NetworkManager","ActivateConnection",vec![path(&previous),path(&device),path("/")],Duration::from_secs(2));}
+        if !handoff{if let (Some(previous),Some(device))=(previous,device){let _=self.call("org.freedesktop.NetworkManager","/org/freedesktop/NetworkManager","org.freedesktop.NetworkManager","ActivateConnection",vec![path(&previous),path(&device),path("/")],Duration::from_secs(2));}}
         self.offer=None;
     }
 }
@@ -487,9 +563,11 @@ pub fn run(fd:i32)->Result<()>{
                     "activate"=>radio.activate().map(|_|json!({"active":true})),
                     "release"=>{let stream=v["stream"].as_str().ok_or("missing stream")?;let device=v["device"].as_str().ok_or("missing device")?;radio.state.slots.remove(&(stream.into(),device.into()));Ok(json!({}))},
                     "open-business"=>{let port=v["port"].as_u64().and_then(|v|u16::try_from(v).ok()).ok_or("invalid business port")?;radio.open_business(port).map(|_|json!({"pending":true}))},
-                    "projection"=>{radio.projection_active=v["active"].as_bool().ok_or("projection active flag required")?;if !radio.projection_active{radio.reconnect_at=Instant::now();radio.reconnect_attempts=0;}Ok(json!({}))},
+                    "projection"=>{radio.projection_active=v["active"].as_bool().ok_or("projection active flag required")?;
+                        radio.state.selection.ble_window(radio.projection_active);
+                        if !radio.projection_active{radio.reconnect_at=Instant::now();radio.reconnect_attempts=0;}Ok(json!({}))},
                     "status"=>Ok(json!({"active":radio.activated,"streams":radio.state.slots.len()})),
-                    "close"=>{radio.cleanup();let _=radio.ipc.send(&json!({"id":v.get("id"),"ok":true,"closed":true}),None);break;},
+                    "close"=>{radio.cleanup(radio.c.managed_handoff&&v["handoff"]==true);let _=radio.ipc.send(&json!({"id":v.get("id"),"ok":true,"closed":true}),None);break;},
                     _=>Err("unknown radio operation".into()),
                 };
                 match reply{Ok(mut value)=>{value["ok"]=true.into();value["id"]=v.get("id").cloned().unwrap_or(Value::Null);radio.ipc.send(&value,None)?;},Err(error)=>{radio.ipc.send(&json!({"id":v.get("id"),"ok":false,"error":error}),None)?;if op=="activate"{return Err("radio activation failed".into());}}}
@@ -498,7 +576,7 @@ pub fn run(fd:i32)->Result<()>{
             let mut busfd=0;unsafe{(radio.bus.api.get_fd)(radio.bus.connection,&mut busfd);}
             let mut fds=[libc::pollfd{fd:radio.ipc.fd.as_raw_fd(),events:libc::POLLIN,revents:0},libc::pollfd{fd:busfd,events:libc::POLLIN,revents:0}];unsafe{libc::poll(fds.as_mut_ptr(),2,50);}
         }Ok(())
-    })();radio.cleanup();
+    })();radio.cleanup(false);
     if radio.startup_cancelled{
         // Acknowledge only after temporary networking has been removed and
         // the previous connection restored. EOF has no request to acknowledge.
@@ -536,7 +614,40 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
         let old="/org/bluez/hci0/dev_02_00_00_00_00_01";let new="/org/bluez/hci0/dev_02_00_00_00_00_02";
         assert!(s.allows(old,false,0));assert!(s.selected.is_none());assert!(s.allows(new,true,100));assert!(!s.allows(old,true,101));assert!(s.allows(new,true,102));
     }
+    #[test]fn transient_ble_rpa_does_not_steal_the_selected_classic_peer(){
+        let c:Config=serde_json::from_value(json!({"model":"00040A00","network":false,"manage_controller":false,"peer":"30:8A:F7:39:FD:05","exclude_peers":["69:00:00:00:00:03"]})).unwrap();
+        let mut s=Selection::new(&c).unwrap();
+        let classic="/org/bluez/hci0/dev_30_8A_F7_39_FD_05";
+        let rpa="/org/bluez/hci0/dev_69_00_00_00_00_01";
+        let other="/org/bluez/hci0/dev_69_00_00_00_00_02";
+        assert!(!s.accept_ble_rpa(rpa));
+        s.ble_window(true);
+        assert!(s.accept_ble_rpa(rpa));
+        assert!(s.accept_ble_rpa(rpa));
+        s.ble_window(true);
+        assert!(!s.accept_ble_rpa(other));
+        assert!(!s.accept_ble_rpa("/org/bluez/hci0/dev_69_00_00_00_00_03"));
+        assert!(!s.accept_ble_rpa("/org/bluez/hci0/dev_C9_00_00_00_00_01")); // static random, not RPA
+        assert!(!s.accept_ble_rpa("/org/bluez/hci1/dev_69_00_00_00_00_01"));
+        assert!(s.allows(classic,false,121_000));
+        assert!(!s.allows(rpa,false,102)); // never grants an RFCOMM session
+        assert!(s.accept_ble_rpa(rpa)); // pairing can be requested later in the same projection
+        s.ble_window(false);
+        assert!(!s.accept_ble_rpa(rpa));
+    }
     #[test]fn selection_is_sticky_and_agent_cannot_claim(){let c:Config=serde_json::from_value(json!({"model":"00040A00","network":false,"manage_controller":false,"pair_seconds":10,"exclude_peers":["02:00:00:00:00:01"]})).unwrap();validate(&c).unwrap();let mut s=Selection::new(&c).unwrap();s.deadline=Some(10000);
         assert!(!s.allows("/org/bluez/hci0/dev_02_00_00_00_00_01",true,0));assert!(s.allows("/org/bluez/hci0/dev_02_00_00_00_00_02",false,0));assert!(s.selected.is_none());assert!(s.allows("/org/bluez/hci0/dev_02_00_00_00_00_03",true,0));assert!(!s.allows("/org/bluez/hci0/dev_02_00_00_00_00_02",true,0));assert!(s.allows("/org/bluez/hci0/dev_02_00_00_00_00_03",false,20000));}
+    #[test]fn business_endpoint_follows_live_control_not_saved_reconnect_hint(){
+        let old="/org/bluez/hci0/dev_02_00_00_00_00_01";
+        let new="/org/bluez/hci0/dev_02_00_00_00_00_02";
+        let mut slots=BTreeSet::new();
+        assert!(!business_allowed(&slots,new));
+        slots.insert(("control".into(),new.into()));
+        assert!(business_allowed(&slots,new));assert!(!business_allowed(&slots,old));
+        slots.clear();slots.insert(("business".into(),new.into()));
+        assert!(!business_allowed(&slots,new));
+        slots.clear();slots.insert(("control".into(),old.into()));
+        assert!(business_allowed(&slots,old));assert!(!business_allowed(&slots,new));
+    }
     #[test]fn rejects_management_interface_and_bad_addresses(){for value in ["02:00:00:00:00: 1","02:00:00:00:00:0g","02:00:00:00:00:000"]{assert!(mac(value).is_err());}let c:Config=serde_json::from_value(json!({"model":"00040A00","interface":"end0","peer":"02:00:00:00:00:01"})).unwrap();assert!(validate(&c).is_err());assert_eq!(beacon("00040A00",7).unwrap(),vec![1,1,1,3,0,4,10,4,0,16,7]);}
 }

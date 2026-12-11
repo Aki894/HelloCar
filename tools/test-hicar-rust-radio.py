@@ -152,6 +152,8 @@ async def mock_bus(binary):
     NM_OLD=NM+'/Settings/8'
     NM_NEW=NM+'/Settings/9'
     NM_ACTIVE=NM+'/ActiveConnection/8'
+    rpa = ADAPTER + '/dev_69_00_00_00_00_01'
+    other_rpa = ADAPTER + '/dev_69_00_00_00_00_02'
     ip_state = None
 
     class NetworkManager(ServiceInterface):
@@ -169,11 +171,11 @@ async def mock_bus(binary):
 
     class Device(ServiceInterface):
         def __init__(self):
-            super().__init__('org.freedesktop.NetworkManager.Device');self.disconnected=False
+            super().__init__('org.freedesktop.NetworkManager.Device');self.disconnected=False;self.disconnects=0
         @dbus_property(access=PropertyAccess.READ)
         def ActiveConnection(self)->'o': return NM_ACTIVE
         @method()
-        def Disconnect(self): self.disconnected=True
+        def Disconnect(self): self.disconnected=True;self.disconnects+=1
 
     class ActiveConnection(ServiceInterface):
         def __init__(self):super().__init__('org.freedesktop.NetworkManager.Connection.Active')
@@ -211,6 +213,24 @@ async def mock_bus(binary):
         def Powered(self) -> 'b': return True
         @dbus_property(access=PropertyAccess.READ)
         def Address(self) -> 's': return '02:11:22:33:44:55'
+
+    class LePeer(ServiceInterface):
+        def __init__(self, path):
+            super().__init__('org.bluez.Device1')
+            self.address = path.rsplit('dev_', 1)[1].replace('_', ':')
+            self.connected = False
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Address(self) -> 's': return self.address
+
+        @dbus_property(access=PropertyAccess.READ)
+        def AddressType(self) -> 's': return 'random'
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Connected(self) -> 'b': return self.connected
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Blocked(self) -> 'b': return False
 
     class AgentManager(ServiceInterface):
         def __init__(self):
@@ -279,6 +299,10 @@ async def mock_bus(binary):
             network=NetworkManager();device=Device();settings=Settings();connection=Connection()
             bus.export('/org/bluez',agents);bus.export('/org/bluez',profiles)
             bus.export(ADAPTER,Adapter());bus.export(ADAPTER,advertisements)
+            le_peer, other_le_peer = LePeer(rpa), LePeer(other_rpa)
+            other_le_peer.connected = True
+            bus.export(rpa, le_peer)
+            bus.export(other_rpa, other_le_peer)
             bus.export(NM,network);bus.export(NM_DEVICE,device);bus.export(NM_ACTIVE,ActiveConnection())
             bus.export(NM+'/Settings',settings);bus.export(NM_NEW,connection)
             def owner(message):
@@ -366,6 +390,24 @@ else:
                 event,received=await asyncio.to_thread(channel.receive)
                 assert event['stream']=='business' and len(received)==1
                 for fd in received:os.close(fd)
+
+                async def authorize(path):
+                    reply = await call(AGENT, 'org.bluez.Agent1', 'RequestAuthorization', 'o', [path])
+                    return reply.message_type == MessageType.METHOD_RETURN
+
+                assert not await authorize(rpa)
+                await asyncio.to_thread(channel.call, 'projection', active=True)
+                assert not await authorize(rpa)
+                le_peer.connected = True
+                assert await authorize(rpa)
+                assert await authorize(rpa)
+                await asyncio.to_thread(channel.call, 'projection', active=True)
+                assert not await authorize(other_rpa)
+                reply = await call(BUSINESS, 'org.bluez.Profile1', 'NewConnection',
+                                   'oha{sv}', [rpa, 0, {}], [one.fileno()])
+                assert reply.message_type == MessageType.ERROR
+                await asyncio.to_thread(channel.call, 'projection', active=False)
+                assert not await authorize(rpa)
             finally:one.close();two.close()
             process.send_signal(signal.SIGTERM)
             assert (await asyncio.to_thread(channel.call,'status'))['active']
@@ -375,6 +417,30 @@ else:
             assert device.disconnected and connection.deleted and network.activated==[NM_NEW,NM_OLD]
             assert process.stdout.read()==b'' and process.stderr.read()==b''
             process.stdout.close();process.stderr.close();channel.close();channel=None
+            # Only an explicitly enabled and requested handoff skips the old
+            # uplink. It still removes the AP, unregisters Bluetooth ownership,
+            # and issues NM Disconnect to inhibit autoconnect during handoff.
+            for managed,handoff in ((False,True),(True,False),(True,True)):
+                ip_state.unlink(missing_ok=True)
+                network.activated.clear();connection.deleted=False;device.disconnects=0
+                agents.unregistered=False;advertisements.unregistered=False;profiles.unregistered.clear()
+                parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                process=subprocess.Popen([*json.loads(os.environ.get('HELLOCAR_RUST_RUNNER','[]')),
+                    binary,'radio-worker',str(child.fileno())],pass_fds=(child.fileno(),),
+                    stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
+                child.close();channel=Channel(parent)
+                channel.send(dict(id=0,model='00040A00',sequence=7,network=True,interface='lo',
+                    manage_controller=False,managed_handoff=managed,peer='02:00:00:00:00:02'))
+                ready,fds=await asyncio.to_thread(channel.receive);assert ready['ok'] and not fds
+                await asyncio.to_thread(channel.call,'activate')
+                await asyncio.to_thread(channel.call,'close',handoff=handoff)
+                assert await asyncio.to_thread(process.wait,8)==0
+                assert connection.deleted and agents.unregistered and advertisements.unregistered
+                assert set(profiles.unregistered)=={CONTROL,BUSINESS}
+                assert network.activated==([NM_NEW] if managed and handoff else [NM_NEW,NM_OLD])
+                assert device.disconnects==(2 if managed and handoff else 1)
+                assert process.stdout.read()==b'' and process.stderr.read()==b''
+                process.stdout.close();process.stderr.close();channel.close();channel=None
             # Parent death closes the private descriptor and must perform the
             # same restoration even without an explicit close command.
             parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
@@ -404,7 +470,7 @@ else:
                     stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=cancelled_env)
                 child.close();channel=Channel(parent)
                 channel.send(dict(id=0,model='00040A00',sequence=7,network=True,interface='lo',
-                    manage_controller=False,peer='02:00:00:00:00:02'))
+                    manage_controller=False,managed_handoff=True,peer='02:00:00:00:00:02'))
                 deadline=asyncio.get_running_loop().time()+6
                 while True:
                     try:
@@ -418,7 +484,7 @@ else:
                     await asyncio.sleep(.02)
                 cancelled_at=asyncio.get_running_loop().time()
                 if explicit_close:
-                    reply=await asyncio.to_thread(channel.call,'close')
+                    reply=await asyncio.to_thread(channel.call,'close',handoff=True)
                     assert reply['closed'] and connection.deleted and network.activated==[NM_NEW,NM_OLD]
                 else:
                     channel.close();channel=None

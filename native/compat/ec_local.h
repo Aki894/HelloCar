@@ -1,6 +1,6 @@
 /* Adapt legacy HUKS Ed25519 calls to the public OpenSSL EVP API. */
-#ifndef CARLINK_ED25519_COMPAT_H
-#define CARLINK_ED25519_COMPAT_H
+#ifndef HELLOCAR_ED25519_COMPAT_H
+#define HELLOCAR_ED25519_COMPAT_H
 #include <stddef.h>
 #include <stdint.h>
 void ED25519_public_from_private(uint8_t *public_key, const uint8_t *seed);

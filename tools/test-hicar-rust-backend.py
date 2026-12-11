@@ -17,6 +17,9 @@ import sys
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests/reference'))
+from nearby_wire import pack_frame as nearby_frame
+
 
 def exact(sock, count):
     data = bytearray()
@@ -52,11 +55,17 @@ class Harness:
     address = '02:00:00:00:00:01'
     peer = '02:00:00:00:00:02'
 
-    def __init__(self, binary, base=None, pair_seconds=None, fail_ports=False, stall_prepare=False):
+    def __init__(self, binary, base=None, pair_seconds=None, fail_ports=False, stall_prepare=False, managed_handoff=False, fail_auth=False, reconnect_peer=None):
+        self.binary = str(Path(binary).resolve())
         self.base = free_ports() if base is None else base
         self.pair_seconds = pair_seconds
         self.fail_ports = fail_ports
         self.stall_prepare = stall_prepare
+        self.managed_handoff=managed_handoff
+        self.radio_handoff=False
+        self.fail_auth=fail_auth
+        self.return_projection = 0
+        self.sight_connection = None
         self.control_open = False
         self.sight = socket.socket()
         self.sight.bind(('127.0.0.1', 0))
@@ -64,6 +73,7 @@ class Harness:
         self.sight.settimeout(15)
         self.sight_port = self.sight.getsockname()[1]
         self.trace = []
+        self.audio_commands = []
         self.events = []
         self.errors = queue.Queue()
         self.ended = threading.Event()
@@ -78,12 +88,14 @@ class Harness:
         self.radio = radio
         self.sockets.extend((radio, session, media))
         fds = (child_radio.fileno(), child_session.fileno(), child_media.fileno())
-        args = [*json.loads(os.environ.get('HELLOCAR_RUST_RUNNER', '[]')),
-                str(Path(binary).resolve()), 'run', '--test-mode',
+        self.command = [*json.loads(os.environ.get('HELLOCAR_RUST_RUNNER', '[]')), self.binary]
+        args = [*self.command, 'run', '--test-mode',
                 '--test-listen-ip', '127.0.0.1',
                 '--test-base-port', str(self.base)]
+        if managed_handoff:args.append('--managed-handoff')
         args.extend(('--peer', self.peer) if pair_seconds is None else
                     ('--pair', str(pair_seconds)))
+        if reconnect_peer:args.extend(('--reconnect-peer',reconnect_peer))
         for name, fd in zip(('radio', 'session', 'media'), fds):
             args.extend((f'--test-{name}-fd', str(fd)))
         self.process = subprocess.Popen(args, pass_fds=fds, stdout=subprocess.PIPE,
@@ -146,6 +158,7 @@ class Harness:
             self.trace.append(('radio', operation))
             result = {'id': value['id'], 'ok': True}
             if operation == 'prepare':
+                assert value['managed_handoff']==self.managed_handoff
                 if self.stall_prepare:
                     continue
                 assert value['peer'] == (self.peer if self.pair_seconds is None else None)
@@ -160,6 +173,7 @@ class Harness:
                 for offset in range(3):
                     with socket.create_connection(('127.0.0.1', self.base + offset), 1):
                         pass
+            if operation=='close':self.radio_handoff=value.get('handoff',False)
             self.send_radio(result)
             if operation == 'close':
                 return
@@ -185,8 +199,14 @@ class Harness:
             return {'ready': True, 'wire_identity_sha256': hashlib.sha256(own).hexdigest()}
         if operation == 'auth-open':
             return {'generation': 1}
+        if operation == 'open':
+            return {'channel':7}
+        if operation == 'nearby':
+            assert value['channel']==7 and bytes.fromhex(value['payload'])==b'NEGOTIATE'
+            return {'business_endpoint':18}
         if operation == 'auth':
             assert json.loads(value['envelope']) == {'synthetic': True}
+            if self.fail_auth:return {'ok':False,'failure':'auth_failed','error':'private packet PIN=123456'}
             return {'metadata': {'key_ready': True}, 'key': bytes(range(16)).hex()}
         if operation == 'dmsdp-open':
             assert value['generation'] == 1
@@ -199,15 +219,33 @@ class Harness:
             assert value['session'] == 2 and self.control_open
             self.control_open = False
         if operation == 'dmsdp-receive':
-            valid = bytes.fromhex(value['data']) == b'VALID'
-            return {'events': [{'valid': True}] if valid else [], 'pending': [],
+            data = bytes.fromhex(value['data'])
+            if data.startswith(b'$'):
+                # Decode native display and audio focus records with the Rust
+                # codec before passing its events through the real owner.
+                def framed(payload,kind=0):
+                    return bytes([kind])+len(payload).to_bytes(2,'big')+payload
+                negotiation=framed(b'SET_PARAMETER * DMSDP/1.0\r\nCSeq: 1\r\nCryptoVer: 1\r\nCryptoSwitch: 222\r\nCryptoAlg: null\r\n\r\n')
+                request=dict(op='dmsdp-session',key='',device_info=dict(deviceId='synthetic-owner',deviceName='HelloCar'),audio=False,steps=[dict(receive=negotiation.hex()),dict(receive=framed(data).hex())])
+                native=subprocess.run([*self.command, 'codec'],input=json.dumps(request)+'\n',text=True,capture_output=True,check=True,timeout=5)
+                decoded=json.loads(native.stdout)
+                assert decoded['ok'], decoded
+                return dict(events=decoded['result']['steps'][1]['events'],pending=[],state=dict(negotiated=True,media_port=self.sight_port))
+            audio = {
+                b'MIC_READY': dict(microphone_ready=True,service='mic1',port=55300,session=44),
+                b'MEDIA_READY': dict(audio_ready=True, service='speaker1', modem=False, port=55100, session=42),
+                b'CALL_READY': dict(audio_ready=True, service='modemSpeaker', modem=True, port=55200, session=43),
+                b'MEDIA_STOP': dict(audio_stopped=True, service='speaker1', modem=False),
+                b'CALL_STOP': dict(audio_stopped=True, service='modemSpeaker', modem=True),
+            }
+            return {'events': [audio[data]] if data in audio else ([{'valid': True}] if data == b'VALID' else []), 'pending': [],
                     'state': {'negotiated': True, 'media_port': self.sight_port}}
         if operation == 'dmsdp-heartbeat':
             return {'heartbeat': b'H'.hex(), 'pending': []}
         if operation == 'hisight-open':
             return {'session': 3, 'initial': b'ANNOUNCE'.hex()}
         if operation == 'hisight-receive':
-            return {'pending': [], 'state': {'media_endpoint': 50100,
+            return {'events':[], 'pending': [], 'state': {'media_endpoint': 50100,
                                              'input_endpoint': 50101}}
         if operation == 'hisight-play':
             return {'pending': [b'PLAY'.hex()]}
@@ -224,14 +262,17 @@ class Harness:
             return {'ready': True, 'audio_ports': [50102, -1], 'state': {}}
         if operation == 'set-video':
             self.video.set()
+        if operation in ('audio-service', 'audio-role', 'audio-ready', 'audio-stop'):
+            self.audio_commands.append(dict(value))
         active = self.video.is_set() and not self.ended.is_set()
-        return {'state': {'active': active, 'connected': active,
+        return {'state': {'active': active, 'connected': active, 'return_projection': self.return_projection,
                           'video_ended': self.ended.is_set(), 'video_frames': int(active),
                           'epoch_video_frames': int(active)}}
 
     def sight_worker(self):
         endpoint, _ = self.sight.accept()
         self.sockets.append(endpoint)
+        self.sight_connection = endpoint
         endpoint.settimeout(15)
         assert exact(endpoint, len(b'ANNOUNCE')) == b'ANNOUNCE'
         endpoint.sendall(b'SETUP')
@@ -284,6 +325,51 @@ class Harness:
 
 
 def run(binary):
+    # A newly selected phone must drive the negotiated business-channel request
+    # even when an unrelated saved phone supplied the optional reconnect hint.
+    pairing=Harness(binary,pair_seconds=120,reconnect_peer='02:00:00:00:00:03')
+    remote=None
+    try:
+        pairing.wait(lambda:bool(pairing.event('ready')))
+        remote,handed=socket.socketpair()
+        pairing.send_radio({'event':'rfcomm','stream':'control','device':'/mock/new-phone','address':pairing.peer,'initiator':False},handed.fileno())
+        handed.close();remote.sendall(nearby_frame(0,b'NEGOTIATE'))
+        pairing.wait(lambda:('radio','open-business') in pairing.trace)
+        assert pairing.event('target_selected')[-1]['address']==pairing.peer
+    finally:
+        if remote:remote.close()
+        pairing.close()
+    pairing.check()
+    rejected=Harness(binary,pair_seconds=120,fail_auth=True)
+    remote=None
+    try:
+        rejected.wait(lambda:bool(rejected.event('ready')))
+        remote,handed=socket.socketpair()
+        rejected.send_radio({'event':'rfcomm','stream':'business','device':'/mock/new-phone','address':rejected.peer},handed.fileno())
+        handed.close();remote.sendall(b'{"synthetic":true}')
+        rejected.wait(lambda:bool(rejected.event('auth_parse_stopped')))
+        assert rejected.event('auth_parse_stopped')[-1]['reason']=='auth_failed'
+        assert '123456' not in json.dumps(rejected.events)
+        assert rejected.process.poll() is None
+        rejected.wait(lambda:('session','auth-close') in rejected.trace)
+    finally:
+        if remote:remote.close()
+        rejected.close()
+    rejected.check()
+    # The manager's private signal reaches only an already-ready owner; its
+    # radio worker receives explicit handoff intent after graceful teardown.
+    for managed,handoff in ((False,False),(True,False),(True,True)):
+        selected=Harness(binary,managed_handoff=managed)
+        try:
+            selected.authenticate();selected.project()
+            selected.stopping.set()
+            selected.process.send_signal(signal.SIGUSR1 if handoff else signal.SIGTERM)
+            assert selected.process.wait(timeout=6)==0
+        finally:selected.close()
+        selected.check()
+        assert selected.radio_handoff==(managed and handoff)
+        assert ('session','close') in selected.trace and ('radio','close') in selected.trace
+
     preparing = Harness(binary, stall_prepare=True)
     try:
         preparing.wait(lambda: ('radio', 'prepare') in preparing.trace)
@@ -298,6 +384,49 @@ def run(binary):
     try:
         owner.authenticate()
         control = owner.project()
+        # The actual SDK2 native exit uses module3/cmd103 + BE32 action202
+        # + service JSON; a generic RTSP PAUSE must never open our menu.
+        owner.sight_connection.sendall(b'PAUSE')
+        time.sleep(.08)
+        assert ('media','open-menu') not in owner.trace
+        body=bytes([103|128])+(202).to_bytes(4,'big')+json.dumps(dict(deviceId='synthetic-owner',deviceName='',serviceId='display1',serviceType=8,properties={},status={}),separators=(',',':')).encode()
+        native_exit=b'$'+(3).to_bytes(4,'big')+bytes([255])*4+len(body).to_bytes(2,'big')+body
+        control.sendall(native_exit)
+        owner.wait(lambda: ('media','open-menu') in owner.trace)
+        before_play=owner.trace.count(('session','hisight-play'))
+        before_resume=owner.trace.count(('session','dmsdp-display-resume'))
+        owner.return_projection=1
+        owner.wait(lambda: owner.trace.count(('session','dmsdp-display-resume'))==before_resume+1)
+        time.sleep(.35)
+        assert owner.trace.count(('session','dmsdp-display-resume'))==before_resume+1
+        assert owner.trace.count(('session','hisight-play'))==before_play
+        assert not owner.event('hisight_closed') and owner.process.poll() is None
+        # Independent speaker lifetimes must reach the media owner with their
+        # advertised UDP endpoints, including call takeover and resume cleanup.
+        stages = (
+            (b'MEDIA_READY', [dict(op='audio-service', service='speaker1', active=True, port=55100), dict(op='audio-ready')]),
+            (b'CALL_READY', [dict(op='audio-service', service='modemSpeaker', active=True, port=55200), dict(op='audio-role', role=3), dict(op='audio-ready')]),
+            (b'MEDIA_STOP', [dict(op='audio-service', service='speaker1', active=False)]),
+            (b'CALL_STOP', [dict(op='audio-service', service='modemSpeaker', active=False), dict(op='audio-role', role=0), dict(op='audio-stop')]),
+        )
+        def focus(kind,usage=b''):
+            return b'$'+(4).to_bytes(4,'big')+kind.to_bytes(4,'big')+len(usage).to_bytes(2,'big')+usage
+        stages=stages[:1]+(
+            (b'MIC_READY',[]),
+            (focus(2,b'2'),[dict(op='audio-role',role=3),dict(op='audio-ready')]),
+            (focus(3,b'12'),[]),
+            (focus(2,b'13'),[]),
+            (focus(2,b'1'),[dict(op='audio-role',role=0),dict(op='audio-ready')]),
+            (focus(2,b'2'),[dict(op='audio-role',role=3),dict(op='audio-ready')]),
+            (focus(5),[dict(op='audio-role',role=0),dict(op='audio-ready')]),
+        )+stages[1:]
+        expected_audio = []
+        for record, expected in stages:
+            expected_audio.extend(expected)
+            control.sendall(record)
+            owner.wait(lambda: len(owner.audio_commands) >= len(expected_audio))
+            if not expected:time.sleep(.05)
+            assert owner.audio_commands == expected_audio, 'speaker route/lifetime command mismatch'
         # A second control connection must be rejected without touching the owner.
         with socket.create_connection(('127.0.0.1', owner.base + 2), 2) as duplicate:
             duplicate.settimeout(2)
