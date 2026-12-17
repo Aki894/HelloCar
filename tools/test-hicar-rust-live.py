@@ -108,7 +108,7 @@ def clock_peer(server, failures):
 
 def check(binary):
     runner = json.loads(os.environ.get('HELLOCAR_RUST_RUNNER', '[]'))
-    with tempfile.TemporaryDirectory(prefix='carlink-media-rust-') as directory:
+    with tempfile.TemporaryDirectory(prefix='hellocar-media-rust-') as directory:
         root = Path(directory)
         source = socket.socket(socket.AF_UNIX)
         source.bind(str(root/'live.sock'))
@@ -118,8 +118,10 @@ def check(binary):
         fake = root/'decoder.py'
         fake.write_text('''#!/usr/bin/env python3
 import os,sys
+from pathlib import Path
 encoder = 'adts' in sys.argv
 if encoder:
+    Path(__file__).with_suffix('.pid').write_text(str(os.getpid()))
     split = sys.argv.index('-i')
     before, after = sys.argv[:split], sys.argv[split+1:]
     assert before[before.index('-ar')+1] == '16000'
@@ -194,7 +196,7 @@ while True:
                     break
             assert resumed[1] == 1
             # Valid RTP/PES and AES framing can still contain malformed ES.
-            # Reject it before CarLife, fence dependent pictures, and preserve
+            # Reject it before delivery, fence dependent pictures, and preserve
             # the established phone session while awaiting a genuine IDR.
             before_bad = rpc(ipc, dict(op='status'))['state']
             malformed = (b'no-annexb-start-code', b'\0\0\0\1\xe5forbidden-bit',
@@ -281,6 +283,21 @@ while True:
                 rpc(ipc, dict(op='audio-service', service='speaker1', active=False))
             finally:
                 call_udp.close()
+            # VoIP and navigation/music share the same advertised speaker1
+            # port. Focus transitions must flush old PCM and never queue call
+            # tails as media after hangup.
+            rpc(ipc,dict(op='audio-service',service='speaker1',active=True,port=udp.getsockname()[1]))
+            rpc(ipc,dict(op='audio-role',role=3));rpc(ipc,dict(op='audio-ready'))
+            before_voip=rpc(ipc,dict(op='status'))['state']['audio_frames']
+            for stream in (1003,1009,1000):
+                udp.sendto(audio_packet(cipher,0,stream=stream),('127.0.0.1',audio_port))
+            until_frame(live,3,lambda f:f[1]==3)
+            assert rpc(ipc,dict(op='status'))['state']['audio_frames']==before_voip+1
+            rpc(ipc,dict(op='audio-role',role=0));rpc(ipc,dict(op='audio-ready'))
+            udp.sendto(audio_packet(cipher,1,stream=1000),('127.0.0.1',audio_port))
+            udp.sendto(audio_packet(cipher,0,stream=1003),('127.0.0.1',audio_port))
+            until_frame(live,3,lambda f:f[1]==0)
+            assert rpc(ipc,dict(op='status'))['state']['audio_frames']==before_voip+2
             # Datagram framing and selected source checks reject unexpected
             # senders independently of the connected TCP control session.
             udp.sendto(b'\xab\0\0wrong', ('127.0.0.1', audio_port))
@@ -343,7 +360,7 @@ while True:
             # adapter has sent teardown and closed its IPC endpoint.
             process.send_signal(signal.SIGTERM)
             assert rpc(ipc, dict(op='status'))['state']['video_open']
-            # CarLife source reconnect keeps the compressed stream bounded and
+            # Media consumer reconnect keeps the compressed stream bounded and
             # restores only at a genuine IDR, with cached SPS/PPS.
             live.close();live = None
             live, _ = source.accept()
@@ -382,8 +399,35 @@ while True:
                         assert (stamp-lower) & 0xffffffff <= (upper-lower) & 0xffffffff
                     assert (stamp-origin) & 0xffffffff == sequence * 1920
                     assert rtp[12:16] == bytes([255,241,76,128])  # AAC-LC, 48k stereo
+                # Kill only the native encoder. The negotiated phone demand
+                # stays active; the owner restarts it with a fresh capture id.
+                encoder_pid = int(fake.with_suffix('.pid').read_text())
+                os.kill(encoder_pid, signal.SIGKILL)
+                failed = json.loads(until_frame(live, 7, lambda f: not json.loads(f[3])['active'])[3])
+                assert failed['generation'] == request['generation']
+                resumed = json.loads(until_frame(live, 7, lambda f: json.loads(f[3])['active'])[3])
+                assert resumed['generation'] > request['generation']
+                before_recovery = rpc(ipc, dict(op='status'))['state']
+                assert before_recovery['video_open'] and before_recovery['active']
+                fresh = struct.pack('<Q', resumed['generation']) + bytes(640)
+                new_packet = struct.pack('<IBBHQ', 12+len(fresh),130,0,0,0)+fresh
+                live.sendall(packet + new_packet)
+                encrypted, _ = microphone_peer.recvfrom(1500)
+                rtp = cipher.decrypt(encrypted[3:])
+                assert rtp[:4] == b'\x80\x60\x00\x02' and int.from_bytes(rtp[8:12],'big') == 1100
+                microphone_peer.settimeout(.1)
+                try:
+                    microphone_peer.recvfrom(1500)
+                    raise AssertionError('retired microphone generation leaked into restarted encoder')
+                except socket.timeout:
+                    pass
+                # Stopping demand during the next backoff cancels its retry.
+                os.kill(int(fake.with_suffix('.pid').read_text()), signal.SIGKILL)
+                until_frame(live, 7, lambda f: not json.loads(f[3])['active'])
                 rpc(ipc, dict(op='microphone-stop'))
-                assert not json.loads(until_frame(live,7)[3])['active']
+                time.sleep(.65)
+                cancelled = rpc(ipc, dict(op='status'))['state']
+                assert not cancelled['microphone_active'] and not cancelled['microphone_retry_pending']
                 live.sendall(struct.pack('<IBBHQ', 12+len(payload),130,0,0,0)+payload)
                 microphone_peer.settimeout(.1)
                 try:
@@ -408,6 +452,17 @@ while True:
                 assert not rpc(ipc, dict(op='status'))['state']['call_active']
             finally:
                 microphone_peer.close()
+            # The display request is a control record on the live socket.
+            # Returning to projection fences video and preserves its epoch.
+            before_return = rpc(ipc, dict(op='status'))['state']
+            rpc(ipc, dict(op='open-menu'))
+            assert until_frame(live, 8) == (8, 0, 0, b'')
+            feedback(live, dict(type='return-projection'))
+            until_frame(live, 6)
+            returned = rpc(ipc, dict(op='status'))['state']
+            assert returned['return_projection'] == before_return['return_projection'] + 1
+            assert returned['active'] and returned['waiting_key'] and returned['video_open']
+            assert returned['audio_generation'] == before_return['audio_generation']
             # EOF must turn the source inactive immediately, even when the
             # separate RTSP control socket remains open.
             video.close();video = None
@@ -437,7 +492,7 @@ while True:
                 clock_thread.join(1)
     print(json.dumps(dict(rust_media_io='passed', h264_passthrough=True, encrypted_video=True,
         udp_audio_native_process_pcm=True, touch_move_release=True, eof_source_inactive=True,
-        carlife_reconnect_idr=True, audio_generation_isolated=True, clock_four_timestamp=True,
+        consumer_reconnect_idr=True, audio_generation_isolated=True, clock_four_timestamp=True,
         broken_feedback_release=True, input_reconnect=True, epoch_readiness=True,
         malformed_annexb_recovery=True, private_ipc_only=True)))
 

@@ -20,11 +20,12 @@ cmake -S native -B .build/native-host -G Ninja \
 cmake --build .build/native-host --parallel 4
 "$python" native/test_library.py .build/native-host/libhellocar_hichain.so
 "$python" native/test_pake.py .build/native-host/libhellocar_hichain.so
-cargo +"$RUST_VERSION" test --locked
+HELLOCAR_AUDIO_TEST_BINARY=/usr/bin/ffmpeg cargo +"$RUST_VERSION" test --locked
 cargo +"$RUST_VERSION" build --locked
 host=target/debug/hellocar
 for suite in test-hicar-rust test-hicar-rust-hisight test-hicar-rust-dmsdp \
-             test-hicar-rust-live test-hicar-rust-radio test-hicar-rust-backend; do
+             test-hicar-rust-live test-hicar-rust-radio test-hicar-rust-backend \
+             test-hicar-rust-identity-init; do
   "$python" "tools/$suite.py" "$host"
 done
 "$python" tools/test-hicar-rust-auth.py "$host" .build/native-host/libhellocar_hichain.so
@@ -41,7 +42,7 @@ python3 tools/package.py --arch armv7 --binary target/armv7-unknown-linux-gnueab
   --native .build/native-armv7/libhellocar_hichain.so --sources .build/native-sources
 export HELLOCAR_RUST_RUNNER=$(python3 -c 'import json,os; print(json.dumps(["qemu-arm","-L","/usr/arm-linux-gnueabihf","-E","LD_LIBRARY_PATH="+os.getcwd()+"/dist/hellocar-linux-armv7/lib:/usr/arm-linux-gnueabihf/lib"]))')
 arm=target/armv7-unknown-linux-gnueabihf/release/hellocar
-for suite in test-hicar-rust test-hicar-rust-hisight test-hicar-rust-dmsdp; do
+for suite in test-hicar-rust test-hicar-rust-hisight test-hicar-rust-dmsdp test-hicar-rust-identity-init; do
   "$python" "tools/$suite.py" "$arm"
 done
 "$python" tools/test-hicar-rust-radio.py "$arm" --contracts-only

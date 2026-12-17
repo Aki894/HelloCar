@@ -3,6 +3,7 @@ use serde_json::json;
 fn help() {
     println!("HelloCar {} — Linux wireless HiCar receiver", env!("CARGO_PKG_VERSION"));
     println!("Usage: hellocar run --network-interface IFACE (--peer MAC | --pair SECONDS) [OPTIONS]");
+    println!("       hellocar identity-init [--identity PATH] [--name NAME]");
     println!("  --identity PATH       Private persisted identity and fixed PIN");
     println!("  --auth-store PATH     Persistent native authentication key directory");
     println!("  --auth-library PATH   Native HiChain compatibility library");
@@ -10,6 +11,7 @@ fn help() {
     println!("  --audio-binary PATH   Audio-only FFmpeg or a system FFmpeg executable");
     println!("  --adapter PATH        BlueZ adapter path (default /org/bluez/hci0)");
     println!("  --duration SECONDS    Stop after this duration; 0 runs until signalled");
+    println!("  --managed-handoff    On SIGUSR1, release radio without restoring the prior Wi-Fi profile");
     println!("Developer commands: codec, identity-check; private workers are launched internally.");
 }
 
