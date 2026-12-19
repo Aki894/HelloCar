@@ -27,11 +27,11 @@ impl Offer {
         let out=Self{ssid:text(v,"ssid")?.into(),bssid:text(v,"bssid")?.into(),password:text(v,"password")?.into(),
             owner:text(v,"owner_ip")?.into(),client:text(v,"client_ip")?.into(),port:number(v,"port")?};
         if !(1..=32).contains(&out.ssid.len())||!(8..=63).contains(&out.password.len())||!(1024..=65532).contains(&out.port)
-            ||!valid_mac(&out.bssid)||number(v,"frequency")?!=5745{return Err("invalid network offer".into());}
+            ||!valid_mac(&out.bssid)||!(4900..=5900).contains(&number(v,"frequency")?){return Err("invalid network offer".into());}
         for s in [&out.ssid,&out.password]{if !s.is_ascii()||s.bytes().any(|b|matches!(b,0|b'\n'|b'\r'|b'#')){return Err("invalid network text".into());}}
         let owner=out.owner.parse::<std::net::Ipv4Addr>().map_err(|_|"invalid owner address")?;
         let client=out.client.parse::<std::net::Ipv4Addr>().map_err(|_|"invalid client address")?;
-        if owner==client||owner.octets()[..3]!=[192,168,49]||client.octets()[..3]!=[192,168,49]{return Err("invalid private network".into());}Ok(out)
+        if owner==client||owner.octets()[..3]!=client.octets()[..3]||!owner.is_private()||!client.is_private(){return Err("invalid private network".into());}Ok(out)
     }
     fn credentials(&self)->Vec<u8>{format!("{}##{}\n{}\n{}\n5745\n1##version:3##{}##2##hicarApIp:{}",self.client,self.ssid,self.bssid,self.password,self.port,self.owner).into_bytes()}
 }

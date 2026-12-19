@@ -138,6 +138,7 @@ pub fn differential(v:&Value)->Result<Value>{
 
 #[cfg(unix)]mod linux{
 use super::*;
+use super::super::user_rfcomm::{Dial, Incoming, Listeners, SdpQuery as UserSdpQuery, dial, start_listeners};
 use libloading::Library;
 use std::{ffi::{c_char,c_int,c_long,c_void,CStr,CString},io::{self,Read},mem,os::fd::{AsRawFd,FromRawFd,OwnedFd},path::Path,process::Command,ptr,time::{Duration,Instant}};
 const PROPERTIES:&str="org.freedesktop.DBus.Properties";
@@ -342,41 +343,9 @@ impl State{
     }
 }
 
-#[derive(Serialize)]struct Offer{ssid:String,bssid:String,password:String,owner_ip:&'static str,client_ip:&'static str,frequency:u32,port:u16}
-struct SdpQuery{child:std::process::Child,out:std::process::ChildStdout,bytes:Vec<u8>,deadline:Instant,peer:String}
-impl Drop for SdpQuery{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();}}
-impl SdpQuery{
-    fn spawn(mut command:Command,peer:String,timeout:Duration)->Result<Self>{
-        let mut child=command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|_|"cannot start SDP discovery")?;
-        let out=child.stdout.take().ok_or("SDP output unavailable")?;let flags=unsafe{libc::fcntl(out.as_raw_fd(),libc::F_GETFL)};
-        if flags<0||unsafe{libc::fcntl(out.as_raw_fd(),libc::F_SETFL,flags|libc::O_NONBLOCK)}<0{let _=child.kill();let _=child.wait();return Err("cannot configure nonblocking SDP output".into());}
-        Ok(Self{child,out,bytes:vec![],deadline:Instant::now()+timeout,peer})
-    }
-    fn poll(&mut self)->Result<Option<u16>>{
-        if Instant::now()>=self.deadline{return Err("SDP discovery timed out".into());}
-        // Bound per-tick work as well as total output so D-Bus/IPC stays live.
-        let mut buf=[0u8;4096];for _ in 0..2{match self.out.read(&mut buf){Ok(0)=>break,Ok(n)=>{if self.bytes.len()+n>65536{return Err("SDP output exceeds limit".into());}self.bytes.extend_from_slice(&buf[..n]);},Err(e)if e.kind()==io::ErrorKind::WouldBlock=>break,Err(_)=>return Err("SDP output failed".into())}}
-        if let Some(status)=self.child.try_wait().map_err(|_|"SDP process failed")?{
-            if !status.success(){return Err("SDP discovery failed".into());}
-            // Finished children may still have more than one tick of buffered data.
-            match self.out.read(&mut buf){Ok(0)=>return rfcomm_channel(&self.bytes).map(Some),Ok(n)=>{if self.bytes.len()+n>65536{return Err("SDP output exceeds limit".into());}self.bytes.extend_from_slice(&buf[..n]);},Err(e)if e.kind()==io::ErrorKind::WouldBlock=>{},Err(_)=>return Err("SDP output failed".into())}
-        }Ok(None)
-    }
-}
-fn rfcomm_socket(peer:&str,port:u16)->Result<OwnedFd>{
-    if !(1..=30).contains(&port){return Err("invalid outgoing RFCOMM channel".into());}
-    #[repr(C)]struct RcAddress{family:u16,address:[u8;6],channel:u8}
-    let mut bytes=[0u8;6];for(dst,src)in bytes.iter_mut().rev().zip(mac(peer)?.split(':')){*dst=u8::from_str_radix(src,16).map_err(|_|"invalid selected peer")?;}
-    let raw=unsafe{libc::socket(31,libc::SOCK_STREAM|libc::SOCK_NONBLOCK|libc::SOCK_CLOEXEC,3)};if raw<0{return Err("cannot create outgoing RFCOMM socket".into());}let fd=unsafe{OwnedFd::from_raw_fd(raw)};
-    let address=RcAddress{family:31,address:bytes,channel:port as u8};let result=unsafe{libc::connect(raw,&address as *const _ as *const libc::sockaddr,mem::size_of_val(&address) as _)};
-    if result<0&&io::Error::last_os_error().raw_os_error()!=Some(libc::EINPROGRESS){return Err("outgoing RFCOMM connection failed".into());}Ok(fd)
-}
-fn rfcomm_ready(fd:&OwnedFd,started:Instant)->Option<bool>{
-    if started.elapsed()>=Duration::from_secs(12){return Some(false);}let mut p=libc::pollfd{fd:fd.as_raw_fd(),events:libc::POLLOUT,revents:0};let n=unsafe{libc::poll(&mut p,1,0)};
-    if n==0{return None;}let mut error=0i32;let mut len=mem::size_of::<i32>() as libc::socklen_t;
-    Some(n>0&&unsafe{libc::getsockopt(fd.as_raw_fd(),libc::SOL_SOCKET,libc::SO_ERROR,&mut error as *mut _ as *mut c_void,&mut len)}==0&&error==0)
-}
-struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,advertisement:bool,restore_connectable:bool,restore_bondable:bool,activated:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,business_connect:Option<(OwnedFd,Instant)>,sdp_query:Option<SdpQuery>,control_connect:Option<(OwnedFd,Instant,String)>}
+#[derive(Serialize)]struct Offer{ssid:String,bssid:String,password:String,owner_ip:String,client_ip:String,frequency:u32,port:u16}
+/* user-space RFCOMM/SDP bridge: see hicar::user_rfcomm (hicar-rfcomm crate) */
+struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,advertisement:bool,restore_connectable:bool,restore_bondable:bool,activated:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,listeners:Option<Listeners>,business_connect:Option<(Dial,Instant)>,sdp_query:Option<UserSdpQuery>,control_connect:Option<(Dial,Instant,String)>}
 impl Radio{
     fn call(&mut self,d:&str,p:&str,i:&str,m:&str,a:Vec<Arg>,timeout:Duration)->Result<Vec<Arg>>{self.bus.call(&mut self.state,&mut self.ipc,d,p,i,m,a,timeout)}
     fn bluez(&mut self,p:&str,i:&str,m:&str,a:Vec<Arg>)->Result<Vec<Arg>>{self.call("org.bluez",p,i,m,a,Duration::from_secs(5))}
@@ -401,47 +370,32 @@ impl Radio{
         if self.c.network{self.hotspot()?;}self.check_startup_cancel()?;Ok(address)
     }
     fn hotspot(&mut self)->Result<()>{
+        // ER6: the vendor P2P-GO hotspot (nettoold/wpa_supplicant) already
+        // exists; read its parameters instead of creating an AP via NetworkManager.
         let interface=self.c.interface.as_ref().ok_or("wireless interface required")?.clone();
         let addresses:Value=serde_json::from_slice(&command("ip",&["-j","address"])?).map_err(|_|"invalid interface addresses")?;
         let tcp=std::fs::read_to_string("/proc/net/tcp").map_err(|_|"cannot inspect management connections")?;
         let tcp6=match std::fs::read_to_string("/proc/net/tcp6"){Ok(s)=>s,Err(e) if e.kind()==io::ErrorKind::NotFound=>String::new(),Err(_)=>return Err("cannot inspect management connections".into())};
         if ssh_on_interface(&addresses,&interface,&tcp,&tcp6)?{return Err("active SSH uses the wireless interface".into());}
-        if addresses.as_array().is_none_or(|links|links.iter().any(|l|l["addr_info"].as_array().is_some_and(|a|a.iter().any(|a|a["local"].as_str().is_some_and(|s|s.starts_with("192.168.49.")))))){return Err("HiCar subnet already in use".into());}
-        self.bus.nm=self.bus.owner(&mut self.state,&mut self.ipc,"org.freedesktop.NetworkManager")?;
-        let device=self.nm("/org/freedesktop/NetworkManager","org.freedesktop.NetworkManager","GetDeviceByIpIface",vec![text(&interface)])?.first().and_then(Arg::text).ok_or("wireless device missing")?.to_owned();self.device=Some(device.clone());
-        let active=self.property("org.freedesktop.NetworkManager",&device,"org.freedesktop.NetworkManager.Device","ActiveConnection")?.text().unwrap_or("/").to_owned();
-        if active!="/"{let previous=self.property("org.freedesktop.NetworkManager",&active,"org.freedesktop.NetworkManager.Connection.Active","Connection")?.text().ok_or("previous connection missing")?.to_owned();self.previous=Some(previous);}
-        let _=self.nm(&device,"org.freedesktop.NetworkManager.Device","Disconnect",vec![]);
-        let mut random=[0u8;32];std::fs::File::open("/dev/urandom").and_then(|mut f|std::io::Read::read_exact(&mut f,&mut random)).map_err(|_|"cannot obtain hotspot credentials")?;
-        let password=super::super::hex(&random[..16]);let id=format!("hellocar-{}",super::super::hex(&random[16..20]));
-        let mut uuid=random[16..32].to_vec();uuid[6]=(uuid[6]&15)|64;uuid[8]=(uuid[8]&63)|128;let h=super::super::hex(&uuid);let uuid=format!("{}-{}-{}-{}-{}",&h[..8],&h[8..12],&h[12..16],&h[16..20],&h[20..]);
-        let settings=Arg::Array("{sa{sv}}".into(),vec![
-            Arg::Entry(vec![text("connection"),dict(vec![("id",text(&id)),("uuid",text(&uuid)),("type",text("802-11-wireless")),("interface-name",text(&interface)),("autoconnect",Arg::Bool(false))])]),
-            Arg::Entry(vec![text("802-11-wireless"),dict(vec![("ssid",Arg::Array("y".into(),b"HelloCar".iter().copied().map(Arg::Byte).collect())),("mode",text("ap")),("band",text("a")),("channel",Arg::U32(149))])]),
-            Arg::Entry(vec![text("802-11-wireless-security"),dict(vec![("key-mgmt",text("wpa-psk")),("proto",Arg::Array("s".into(),vec![text("rsn")])),("psk",text(&password))])]),
-            Arg::Entry(vec![text("ipv4"),dict(vec![("method",text("shared")),("address-data",Arg::Array("a{sv}".into(),vec![dict(vec![("address",text("192.168.49.1")),("prefix",Arg::U32(24))])]))])]),
-            Arg::Entry(vec![text("ipv6"),dict(vec![("method",text("disabled"))])]),
-        ]);
-        let connection=self.nm("/org/freedesktop/NetworkManager/Settings","org.freedesktop.NetworkManager.Settings","AddConnectionUnsaved",vec![settings])?.first().and_then(Arg::text).ok_or("missing temporary connection")?.to_owned();self.connection=Some(connection.clone());
-        command("iw",&["reg","set","CN"])?;
-        self.nm("/org/freedesktop/NetworkManager","org.freedesktop.NetworkManager","ActivateConnection",vec![path(&connection),path(&device),path("/")])?;
-        // ActivateConnection returns before address configuration completes.
-        // The adapter may still report the previous AP's type/channel, so the
-        // exact address on this interface is required before listeners bind.
-        let deadline=Instant::now()+Duration::from_secs(12);loop{
-            // Parent cancellation must reach cleanup before the manager's
-            // bounded group stop. Each external diagnostic has a 3s limit;
-            // check between them rather than waiting for the whole IP window.
-            self.check_startup_cancel()?;
-            let info=command("iw",&["dev",&interface,"info"])?;let info=String::from_utf8_lossy(&info);
-            self.check_startup_cancel()?;
-            let addresses:Value=serde_json::from_slice(&command("ip",&["-j","address"])?).map_err(|_|"invalid hotspot interface addresses")?;
-            self.check_startup_cancel()?;
-            if info.contains("type AP")&&info.contains("(5745 MHz)")&&hotspot_ipv4_ready(&addresses,&interface){break;}
-            if Instant::now()>=deadline{return Err("5 GHz hotspot IPv4 not ready".into());}std::thread::sleep(Duration::from_millis(100));
+        let info=command("iw",&["dev",&interface,"info"])?;let text=String::from_utf8_lossy(&info);
+        let (mut ssid,mut iftype,mut freq)=(String::new(),String::new(),0u32);
+        for line in text.lines(){let line=line.trim();
+            if let Some(v)=line.strip_prefix("ssid "){ssid=v.trim().to_string();}
+            else if let Some(v)=line.strip_prefix("type "){iftype=v.trim().to_string();}
+            else if let Some(v)=line.strip_prefix("channel "){
+                if let Some(open)=v.find('('){if let Some(close)=v[open..].find(' '){if let Ok(n)=v[open+1..open+close].parse::<u32>(){freq=n;}}}
+            }
         }
+        if iftype!="P2P-GO"&&iftype!="AP"{return Err(format!("interface {interface} is not an AP/P2P-GO hotspot"));}
+        if ssid.is_empty(){return Err("hotspot ssid unavailable".into());}
+        if !(4900..=5900).contains(&freq){return Err("hotspot frequency unavailable or not 5 GHz".into());}
         let bssid=std::fs::read_to_string(Path::new("/sys/class/net").join(&interface).join("address")).map_err(|_|"cannot read hotspot address")?;let bssid=mac(bssid.trim())?;
-        self.offer=Some(Offer{ssid:"HelloCar".into(),bssid,password,owner_ip:"192.168.49.1",client_ip:"192.168.49.2",frequency:5745,port:4005});super::super::crypto::wipe(&mut random);Ok(())
+        let mut owner=None;
+        if let Some(links)=addresses.as_array(){'outer:for l in links{if l["ifname"]==interface.as_str(){if let Some(a)=l["addr_info"].as_array(){for x in a{if x["family"]=="inet"{if let Some(v)=x["local"].as_str(){owner=Some(v.to_string());break 'outer;}}}}}}}
+        let owner=owner.ok_or("hotspot ipv4 unavailable")?;
+        let password=std::env::var("HELLOCAR_AP_PASSWORD").map_err(|_|"HELLOCAR_AP_PASSWORD required for the vendor hotspot")?;
+        let client=std::env::var("HELLOCAR_CLIENT_IP").unwrap_or_else(|_|{let o:Ipv4Addr=owner.parse().unwrap_or(Ipv4Addr::new(0,0,0,0));let o=o.octets();format!("{}.{}.{}.{}",o[0],o[1],o[2],o[3].saturating_add(1))});
+        self.offer=Some(Offer{ssid,bssid,password,owner_ip:owner,client_ip:client,frequency:freq,port:4005});Ok(())
     }
     fn activate(&mut self)->Result<()>{
         if self.activated{return Err("radio already active".into());}
@@ -451,10 +405,9 @@ impl Radio{
         if self.c.manage_controller{let settings=mgmt(self.index()?,4,&[],Duration::from_secs(3))?;if settings.len()<17{return Err("truncated controller information".into());}let current=u32::from_le_bytes(settings[13..17].try_into().unwrap());
             self.restore_bondable=current&16==0;self.restore_connectable=current&2==0;
             if self.restore_bondable{self.setting(9,16,true,Duration::from_secs(3))?;}if self.restore_connectable{self.setting(7,2,true,Duration::from_secs(3))?;}}
-        for (suffix,uuid,channel,business) in [("business",FE36,self.c.channel+1,true),("profile",FE35,self.c.channel,false)]{
-            self.bluez("/org/bluez","org.bluez.ProfileManager1","RegisterProfile",vec![path(&format!("{ROOT}/{suffix}")),text(uuid),dict(vec![("Name",text(if business{"NearbyBusinessSocket"}else{"NearbyServerSocket"})),("Channel",Arg::U16(channel)),("ServiceRecord",text(&service_record(channel,uuid))),("RequireAuthentication",Arg::Bool(false)),("RequireAuthorization",Arg::Bool(false))])])?;
-            if business{self.business=true;}else{self.profile=true;}
-        }
+        // user-space RFCOMM (L2CAP PSM 3) + SDP (PSM 1) listeners replace BlueZ
+        // ProfileManager1 (kernel has no rfcomm.ko; see hicar::user_rfcomm).
+        self.listeners=Some(start_listeners(self.c.channel)?);
         let p=self.c.adapter.clone();self.bluez(&p,"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])])?;self.advertisement=true;self.activated=true;
         if let Some(peer)=self.state.wake_peer.clone(){self.reconnect_allowed=self.property("org.bluez",&peer,"org.bluez.Device1","Paired").ok().and_then(|v|v.boolean())==Some(true);}Ok(())
     }
@@ -464,20 +417,20 @@ impl Radio{
         if !self.state.selection.allows(&peer,false,self.state.origin.elapsed().as_millis() as u64){return Ok(());}
         if self.sdp_query.is_some()||self.control_connect.is_some(){return Ok(());}
         self.reconnect_attempts=self.reconnect_attempts.saturating_add(1);self.reconnect_at=Instant::now()+Duration::from_secs(match self.reconnect_attempts{1=>3,2=>5,_=>10});
-        let address=self.state.selection.address(&peer).ok_or("invalid reconnect peer")?;let mut command=Command::new("/usr/bin/sdptool");command.env("LC_ALL","C");command.args(["search","--bdaddr",&address,"0xfe35"]);
-        self.sdp_query=Some(SdpQuery::spawn(command,peer,Duration::from_secs(8))?);Ok(())
+        let address=self.state.selection.address(&peer).ok_or("invalid reconnect peer")?;
+        self.sdp_query=Some(UserSdpQuery::start(&address,Duration::from_secs(8))?);Ok(())
     }
     fn poll_control(&mut self)->Result<()>{
         if let Some(query)=self.sdp_query.as_mut(){
             let peer=query.peer.clone();let allowed=!self.projection_active&&self.state.slots.is_empty()&&self.state.selection.allows(&peer,false,self.state.origin.elapsed().as_millis() as u64);
             if !allowed{self.sdp_query=None;return Ok(());}
             match query.poll(){Ok(None)=>{},Ok(Some(port))=>{self.sdp_query=None;let address=self.state.selection.address(&peer).ok_or("invalid reconnect peer")?;
-                match rfcomm_socket(&address,port){Ok(fd)=>self.control_connect=Some((fd,Instant::now(),peer)),Err(_)=>{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"rfcomm_connect"}),None);}}
+                match dial(&address,port){Ok(fd)=>self.control_connect=Some((fd,Instant::now(),peer)),Err(_)=>{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"rfcomm_connect"}),None);}}
             },Err(error)=>{self.sdp_query=None;let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":reconnect_failure(&error)}),None);}}
         }
-        if let Some((fd,started,peer))=self.control_connect.as_ref(){
+        if let Some((d,started,peer))=self.control_connect.as_ref(){
             if self.projection_active||!self.state.slots.is_empty()||!self.state.selection.allows(peer,false,self.state.origin.elapsed().as_millis() as u64){self.control_connect=None;return Ok(());}
-            if let Some(ready)=rfcomm_ready(fd,*started){let (fd,_,peer)=self.control_connect.take().unwrap();
+            if let Some(ready)=d.ready(){let (dial,_,peer)=self.control_connect.take().unwrap();let fd=dial.into_fd();
                 if ready&&self.state.selection.allows(&peer,true,self.state.origin.elapsed().as_millis() as u64){let address=self.state.selection.address(&peer).ok_or("invalid reconnect peer")?;
                     self.ipc.send(&json!({"event":"rfcomm","stream":"control","device":peer,"address":address,"initiator":true}),Some(fd.as_raw_fd()))?;self.state.slots.insert(("control".into(),peer));
                     let _=self.ipc.send(&json!({"event":"reconnect-result","success":true}),None);
@@ -491,18 +444,32 @@ impl Radio{
         if !business_allowed(&self.state.slots,selected){return Err("outgoing business peer is not connected".into());}
         let peer=self.state.selection.address(selected).ok_or("invalid selected peer")?;
         if self.state.slots.iter().any(|(stream,_)|stream=="business"){return Err("business connection already present".into());}
-        self.business_connect=Some((rfcomm_socket(&peer,port)?,Instant::now()));Ok(())
+        self.business_connect=Some((dial(&peer,port)?,Instant::now()));Ok(())
     }
     fn poll_business(&mut self)->Result<()>{
-        let Some((fd,started))=self.business_connect.as_ref()else{return Ok(());};let Some(ready)=rfcomm_ready(fd,*started)else{return Ok(());};
-        let (fd,_)=self.business_connect.take().unwrap();if !ready{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"business_connect"}),None);return Ok(());}
+        let Some((d,started))=self.business_connect.as_ref()else{return Ok(());};let Some(ready)=d.ready()else{return Ok(());};
+        let (dial,_)=self.business_connect.take().unwrap();let fd=dial.into_fd();if !ready{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"business_connect"}),None);return Ok(());}
         let device=self.state.selection.selected.clone().ok_or("selected peer missing")?;let address=self.state.selection.address(&device).ok_or("invalid selected peer")?;
         self.ipc.send(&json!({"event":"rfcomm","stream":"business","device":device,"address":address,"initiator":true}),Some(fd.as_raw_fd()))?;
         self.state.slots.insert(("business".into(),device));Ok(())
     }
+    fn poll_inbound(&mut self)->Result<()>{
+        let mut incoming=Vec::new();
+        if let Some(l)=self.listeners.as_ref(){while let Ok(i)=l.rx.try_recv(){incoming.push(i);}}
+        for Incoming{fd,address,stream} in incoming{
+            let device=format!("{}/dev_{}",self.c.adapter,address.replace(':',"_" ));
+            let now=self.state.origin.elapsed().as_millis() as u64;
+            let slot=(stream.to_string(),device.clone());
+            if self.state.closing||self.state.slots.len()>=4||self.state.slots.contains(&slot)||!self.state.selection.allows(&device,false,now){continue;}
+            if !self.state.selection.allows(&device,true,now){continue;}
+            if self.ipc.send(&json!({"event":"rfcomm","stream":stream,"device":device,"address":address,"initiator":false}),Some(fd.as_raw_fd())).is_err(){continue;}
+            self.state.slots.insert(slot);
+        }
+        Ok(())
+    }
     fn index(&self)->Result<u16>{self.c.adapter.rsplit("hci").next().ok_or("invalid adapter")?.parse().map_err(|_|"invalid adapter index".into())}
     fn setting(&self,opcode:u16,mask:u32,enabled:bool,timeout:Duration)->Result<()>{let result=mgmt(self.index()?,opcode,&[u8::from(enabled)],timeout)?;if result.len()<4||(u32::from_le_bytes(result[..4].try_into().unwrap())&mask!=0)!=enabled{return Err("controller setting not applied".into());}Ok(())}
-    fn cleanup(&mut self,handoff:bool){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;
+    fn cleanup(&mut self,handoff:bool){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;if let Some(l)=self.listeners.take(){l.stop();}
         let registrations=[(self.advertisement,self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","UnregisterAdvertisement",format!("{ROOT}/advertisement")),(self.profile,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/profile")),(self.business,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/business")),(self.agent,"/org/bluez".into(),"org.bluez.AgentManager1","UnregisterAgent",format!("{ROOT}/agent"))];
         self.advertisement=false;self.profile=false;self.business=false;self.agent=false;self.activated=false;
         for (active,p,i,m,arg) in registrations{if active{let _=self.call("org.bluez",&p,i,m,vec![path(&arg)],Duration::from_millis(500));}}
@@ -516,26 +483,6 @@ impl Radio{
         if let Some(c)=self.connection.take(){let _=self.call("org.freedesktop.NetworkManager",&c,"org.freedesktop.NetworkManager.Settings.Connection","Delete",vec![],Duration::from_secs(1));}
         if !handoff{if let (Some(previous),Some(device))=(previous,device){let _=self.call("org.freedesktop.NetworkManager","/org/freedesktop/NetworkManager","org.freedesktop.NetworkManager","ActivateConnection",vec![path(&previous),path(&device),path("/")],Duration::from_secs(2));}}
         self.offer=None;
-    }
-}
-#[cfg(test)]mod sdp_process_tests{
-    use super::*;
-    #[test]fn sdp_query_does_not_block_and_cancels_on_deadline(){
-        let mut command=Command::new("/bin/sh");command.args(["-c","exec sleep 5"]);
-        let mut query=SdpQuery::spawn(command,"private-peer".into(),Duration::from_secs(5)).unwrap();let pid=query.child.id() as i32;
-        let before=Instant::now();assert!(query.poll().unwrap().is_none());assert!(before.elapsed()<Duration::from_millis(200));
-        query.deadline=Instant::now()-Duration::from_millis(1);assert_eq!(query.poll().unwrap_err(),"SDP discovery timed out");drop(query);assert_ne!(unsafe{libc::kill(pid,0)},0);
-    }
-    #[test]fn sdp_query_returns_only_verified_rfcomm_channel_after_child_exit(){
-        let output="Service RecHandle: 0x10011\nService Class ID List:\n UUID 128: 0000fe35-0000-1000-8000-00805f9b34fb\nProtocol Descriptor List:\n \"RFCOMM\" (0x0003)\n Channel: 12\n";
-        let mut command=Command::new("/bin/sh");command.args(["-c","printf '%s' \"$1\"","sdp-fixture",output]);
-        let mut query=SdpQuery::spawn(command,"private-peer".into(),Duration::from_secs(5)).unwrap();let until=Instant::now()+Duration::from_secs(3);
-        loop{if let Some(channel)=query.poll().unwrap(){assert_eq!(channel,12);break;}assert!(Instant::now()<until);std::thread::sleep(Duration::from_millis(2));}
-    }
-    #[test]fn sdp_query_bounds_child_output(){
-        let mut command=Command::new("/bin/sh");command.args(["-c","head -c 70000 /dev/zero"]);
-        let mut query=SdpQuery::spawn(command,"private-peer".into(),Duration::from_secs(5)).unwrap();let until=Instant::now()+Duration::from_secs(3);
-        loop{match query.poll(){Err(error)=>{assert_eq!(error,"SDP output exceeds limit");break;},Ok(_)=>{assert!(Instant::now()<until);std::thread::sleep(Duration::from_millis(2));}}}
     }
 }
 fn command(program:&str,args:&[&str])->Result<Vec<u8>>{let mut child=Command::new(program).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|_|"cannot start network diagnostic")?;let deadline=Instant::now()+Duration::from_secs(3);
@@ -554,7 +501,7 @@ pub fn run(fd:i32)->Result<()>{
     let until=Instant::now()+Duration::from_secs(15);let config=loop{if let Some(v)=ipc.receive()?{break v;}if Instant::now()>until{return Err("missing private radio configuration".into());}std::thread::sleep(Duration::from_millis(10));};
     let c:Config=serde_json::from_value(config.clone()).map_err(|_|"invalid radio configuration")?;validate(&c)?;
     let state=State{selection:Selection::new(&c)?,payload:beacon(&c.model,c.sequence)?,power:c.tx_power,instance:0,stopped:false,closing:false,slots:BTreeSet::new(),origin:Instant::now(),wake_peer:c.peer.as_ref().or(c.reconnect_peer.as_ref()).map(|p|format!("{}/dev_{}",c.adapter,p.to_ascii_uppercase().replace(':',"_")))};
-    let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,advertisement:false,restore_connectable:false,restore_bondable:false,activated:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,business_connect:None,sdp_query:None,control_connect:None};
+    let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,advertisement:false,restore_connectable:false,restore_bondable:false,activated:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,listeners:None,business_connect:None,sdp_query:None,control_connect:None};
     let result=(||{
         let address=radio.prepare()?;radio.ipc.send(&json!({"id":config.get("id"),"ok":true,"ready":true,"address":address,"offer":radio.offer}),None)?;
         loop{
@@ -572,7 +519,7 @@ pub fn run(fd:i32)->Result<()>{
                 };
                 match reply{Ok(mut value)=>{value["ok"]=true.into();value["id"]=v.get("id").cloned().unwrap_or(Value::Null);radio.ipc.send(&value,None)?;},Err(error)=>{radio.ipc.send(&json!({"id":v.get("id"),"ok":false,"error":error}),None)?;if op=="activate"{return Err("radio activation failed".into());}}}
             }
-            radio.bus.poll(&mut radio.state,&mut radio.ipc)?;radio.reconnect()?;radio.poll_control()?;radio.poll_business()?;if radio.state.stopped{let _=radio.ipc.send(&json!({"event":"stopped"}),None);break;}
+            radio.bus.poll(&mut radio.state,&mut radio.ipc)?;radio.reconnect()?;radio.poll_control()?;radio.poll_business()?;radio.poll_inbound()?;if radio.state.stopped{let _=radio.ipc.send(&json!({"event":"stopped"}),None);break;}
             let mut busfd=0;unsafe{(radio.bus.api.get_fd)(radio.bus.connection,&mut busfd);}
             let mut fds=[libc::pollfd{fd:radio.ipc.fd.as_raw_fd(),events:libc::POLLIN,revents:0},libc::pollfd{fd:busfd,events:libc::POLLIN,revents:0}];unsafe{libc::poll(fds.as_mut_ptr(),2,50);}
         }Ok(())
@@ -589,18 +536,6 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
 
 #[cfg(test)]mod tests{use super::*;
     fn sdp_record(uuid:&str,protocol:&str)->String{format!("Service RecHandle: 0x10011\nService Class ID List:\n UUID 128: {uuid}\nProtocol Descriptor List:\n{protocol}\n")}
-    #[test]fn sdp_selects_rfcomm_record_after_same_uuid_att_record(){
-        let att=sdp_record(FE35," \"L2CAP\" (0x0100)\n PSM: 31\n \"ATT\" (0x0007)");
-        let rfcomm=sdp_record(FE35," \"L2CAP\" (0x0100)\n \"RFCOMM\" (0x0003)\n Channel: 6");
-        assert_eq!(rfcomm_channel(format!("{att}{rfcomm}").as_bytes()).unwrap(),6);
-        assert_eq!(rfcomm_channel(sdp_record(FE35," \"RFCOMM\" (0x0003)\n Channel: 12").as_bytes()).unwrap(),12);
-    }
-    #[test]fn sdp_rejects_invalid_absent_and_ambiguous_rfcomm_channels(){
-        for value in ["0","31","-1","six"]{assert!(rfcomm_channel(sdp_record(FE35,&format!(" \"RFCOMM\" (0x0003)\n Channel: {value}")).as_bytes()).is_err());}
-        let one=sdp_record(FE35," \"RFCOMM\" (0x0003)\n Channel: 6");assert!(rfcomm_channel(format!("{one}{one}").as_bytes()).is_err());
-        assert!(rfcomm_channel(sdp_record(FE36," \"RFCOMM\" (0x0003)\n Channel: 6").as_bytes()).is_err());
-        assert!(rfcomm_channel(sdp_record(FE35," \"ATT\" (0x0007)\n Channel: 6").as_bytes()).is_err());assert!(rfcomm_channel(&vec![b'A';65537]).is_err());
-    }
     #[test]fn hotspot_requires_target_interface_ipv4_and_prefix(){
         let mut addresses=json!([{"ifname":"other0","addr_info":[{"family":"inet","local":"192.168.49.1","prefixlen":24}]},{"ifname":"wlan0","addr_info":[]}]);
         assert!(!hotspot_ipv4_ready(&addresses,"wlan0"));

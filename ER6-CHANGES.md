@@ -1,0 +1,48 @@
+# ER6 fork notes — user-space RFCOMM/SDP (no kernel `rfcomm.ko`)
+
+Fork of HelloCar (`Aki894/HelloCar` @ `fc4eae2`) for the 2020 Roewe/Feifan ER6 head unit
+(Linux 4.4.84 armv7, `bluetooth.ko` + `hci_uart.ko` present, **no `rfcomm.ko`**).
+
+The stock radio uses kernel RFCOMM sockets (`BTPROTO_RFCOMM`), BlueZ `ProfileManager1`
+and `/usr/bin/sdptool` — all unavailable without kernel RFCOMM. This fork routes the
+same protocol over kernel **L2CAP** sockets (`BTPROTO_L2CAP`) with user-space TS 07.10
+and SDP from the bundled `hicar-rfcomm/` crate (same git tree as `LF2023/hicar-rfcomm`).
+
+## What changed
+
+| File | Change |
+|---|---|
+| `Cargo.toml` | new dependency `hicar-rfcomm = { path = "hicar-rfcomm" }` |
+| `hicar-rfcomm/` | user-space TS 07.10 / SDP crate (frame codec, SDP server/client, RFCOMM server/client sessions, L2CAP socket FFI) |
+| `src/hicar/user_rfcomm.rs` | new: bridge threads between L2CAP and the backend's stream fds — `dial()` (client role: PSM 3 connect + ClientSession handshake + byte pump over a socketpair), `start_listeners()` (SDP server PSM 1 + RFCOMM listener PSM 3; one socketpair per accepted DLC, stream selected by DLCI: `channel*2` = control, `(channel+1)*2` = business), `SdpQuery` (client SDP query replacing `sdptool`) |
+| `src/hicar/radio.rs` | removed `rfcomm_socket`/`rfcomm_ready`/sdptool `SdpQuery`/`rfcomm_channel`; `activate()` starts user-space listeners instead of BlueZ `ProfileManager1.RegisterProfile`; reconnect/business dials use `user_rfcomm::dial`; `poll_inbound()` forwards accepted DLCs to the backend as `rfcomm` events; `hotspot()` reads the **vendor P2P-GO hotspot** (iw / sysfs / ip) instead of creating an AP via NetworkManager |
+| `src/hicar/session.rs` | `Offer::parse` relaxed: owner/client must be in the same private /24 (was hard-coded `192.168.49.x`), frequency any 5 GHz value (was `5745` only) |
+
+Still uses BlueZ (D-Bus) for: `AgentManager1` pairing agent, `LEAdvertisingManager1`
+advertisement, `Adapter1` properties/address, `Device1` properties, and the raw HCI
+`mgmt` socket for bondable/connectable settings.
+
+## New environment/config inputs
+
+| Variable | Meaning |
+|---|---|
+| `HELLOCAR_AP_PASSWORD` | **required** in vendor-hotspot mode: the existing P2P-GO hotspot passphrase (the phone receives it in the offer) |
+| `HELLOCAR_CLIENT_IP` | optional: IP offered to the phone as its own address (default: owner IP with last octet +1) |
+
+`--network-interface IFACE` must name the existing P2P-GO interface (e.g. `p2p-wlan0-0`);
+it is read, not created or modified.
+
+## Known limitations / to verify on the car
+
+- **SDP PSM 1 conflict**: BlueZ 5 `bluetoothd` runs its own SDP server on L2CAP PSM 1.
+  Our user-space SDP server also wants PSM 1 (`hellocar: SDP PSM 1 listen failed: ...`
+  is logged and the rest keeps running). Needs either a BlueZ patch/disable or a
+  record-registration path; not resolved yet.
+- **LE advertising** still goes through BlueZ `LEAdvertisingManager1`, which on
+  Linux 4.4 may lack mgmt "Add Advertising" (>= 4.12); check `SupportedInstances` on the
+  car (M2 output) and fall back to raw HCI LE advertising if needed.
+- Client-side TS 07.10 TX is credit-gated with plain 120-byte chunking (the iAP2-specific
+  message-boundary handling of the author's bridge is not ported; HiCar may need its own).
+- No cross-compile target added yet (`armv7-unknown-linux-gnueabihf`); code is `#![cfg(unix)]`
+  and builds on x86_64 Linux (WSL) with the existing test suite: 54/54 lib tests pass.
+- Verified only as `cargo check` / `cargo test --lib` on x86_64; no on-car run yet.

@@ -1,0 +1,10 @@
+[package]
+name = "hicar-rfcomm"
+version = "0.1.0"
+edition = "2021"
+description = "User-space RFCOMM/TS 07.10 + SDP over kernel L2CAP sockets, for HelloCar on an ER6 head unit without kernel rfcomm.ko"
+license = "MIT"
+
+[lib]
+name = "hicar_rfcomm"
+path = "src/lib.rs"

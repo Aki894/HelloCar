@@ -10,6 +10,8 @@ pub mod dmsdp;
 pub mod live;
 #[cfg(unix)]
 pub mod uplink;
+#[cfg(unix)]
+pub mod user_rfcomm;
 pub mod radio;
 pub mod backend;
 #[cfg(unix)]
