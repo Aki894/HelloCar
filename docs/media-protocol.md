@@ -59,7 +59,12 @@ Supported messages:
 {"type":"key-press","code":1}
 {"type":"keyframe"}
 {"type":"return-projection"}
+{"type":"display-status","stage":"playing"}
 ```
+
+`display-status` is an er6-consumer extension: the consumer reports its display pipeline
+stage (`prerolled`, `playing`, `error`, `stopped`, `exit`). HelloCar stores the last value as
+`consumer_display` in its status so the owner can emit the `display_ready` stage event.
 
 Touch coordinates are normalized to `[0,1]`. Send the first contact to press or move, and an empty contact list to release. The current bridge uses only the first contact. `key-press` generates paired press/release events: 0 home, 1 back, 2 confirm, 3 left, 4 right, 5 up, 6 down, 7 play/pause, 8 next, 9 previous. `keyframe` enters video recovery and waits for the source's next usable keyframe.
 
