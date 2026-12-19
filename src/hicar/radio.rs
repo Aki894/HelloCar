@@ -55,6 +55,17 @@ fn rfcomm_channel(sdp:&[u8])->Result<u16>{
     }
     if channels.len()!=1{return Err("SDP must contain one FE35 RFCOMM service".into());}Ok(channels[0])
 }
+fn parse_ifconfig_ipv4(text:&str)->Option<String>{
+    for line in text.lines(){
+        let l=line.trim();
+        if !l.starts_with("inet ")&&!l.starts_with("inet addr:"){continue;}
+        for tok in l.split_whitespace(){
+            let t=tok.strip_prefix("addr:").unwrap_or(tok);
+            if t.split('.').count()==4&&t.split('.').all(|p|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit())){return Some(t.to_string());}
+        }
+    }
+    None
+}
 fn hotspot_ipv4_ready(addresses:&Value,interface:&str)->bool{
     addresses.as_array().is_some_and(|links|links.iter().any(|link|link["ifname"]==interface
         &&link["addr_info"].as_array().is_some_and(|addresses|addresses.iter().any(|address|
@@ -373,10 +384,12 @@ impl Radio{
         // ER6: the vendor P2P-GO hotspot (nettoold/wpa_supplicant) already
         // exists; read its parameters instead of creating an AP via NetworkManager.
         let interface=self.c.interface.as_ref().ok_or("wireless interface required")?.clone();
-        let addresses:Value=serde_json::from_slice(&command("ip",&["-j","address"])?).map_err(|_|"invalid interface addresses")?;
-        let tcp=std::fs::read_to_string("/proc/net/tcp").map_err(|_|"cannot inspect management connections")?;
-        let tcp6=match std::fs::read_to_string("/proc/net/tcp6"){Ok(s)=>s,Err(e) if e.kind()==io::ErrorKind::NotFound=>String::new(),Err(_)=>return Err("cannot inspect management connections".into())};
-        if ssh_on_interface(&addresses,&interface,&tcp,&tcp6)?{return Err("active SSH uses the wireless interface".into());}
+        let addresses:Option<Value>=command("ip",&["-j","address"]).ok().and_then(|b|serde_json::from_slice(&b).ok());
+        if let Some(links)=addresses.as_ref(){
+            let tcp=std::fs::read_to_string("/proc/net/tcp").map_err(|_|"cannot inspect management connections")?;
+            let tcp6=match std::fs::read_to_string("/proc/net/tcp6"){Ok(s)=>s,Err(e) if e.kind()==io::ErrorKind::NotFound=>String::new(),Err(_)=>return Err("cannot inspect management connections".into())};
+            if ssh_on_interface(links,&interface,&tcp,&tcp6)?{return Err("active SSH uses the wireless interface".into());}
+        }
         let info=command("iw",&["dev",&interface,"info"])?;let text=String::from_utf8_lossy(&info);
         let (mut ssid,mut iftype,mut freq)=(String::new(),String::new(),0u32);
         for line in text.lines(){let line=line.trim();
@@ -391,7 +404,13 @@ impl Radio{
         if !(4900..=5900).contains(&freq){return Err("hotspot frequency unavailable or not 5 GHz".into());}
         let bssid=std::fs::read_to_string(Path::new("/sys/class/net").join(&interface).join("address")).map_err(|_|"cannot read hotspot address")?;let bssid=mac(bssid.trim())?;
         let mut owner=None;
-        if let Some(links)=addresses.as_array(){'outer:for l in links{if l["ifname"]==interface.as_str(){if let Some(a)=l["addr_info"].as_array(){for x in a{if x["family"]=="inet"{if let Some(v)=x["local"].as_str(){owner=Some(v.to_string());break 'outer;}}}}}}}
+        if let Some(links)=addresses.as_ref().and_then(Value::as_array){
+            for l in links{
+                if l["ifname"]==interface.as_str(){if let Some(a)=l["addr_info"].as_array(){for x in a{if x["family"]=="inet"{if let Some(v)=x["local"].as_str(){owner=Some(v.to_string());}}if owner.is_some(){break;}}}}
+                if owner.is_some(){break;}
+            }
+        }
+        if owner.is_none(){if let Ok(out)=command("ifconfig",&[&interface]){owner=parse_ifconfig_ipv4(&String::from_utf8_lossy(&out));}}
         let owner=owner.ok_or("hotspot ipv4 unavailable")?;
         let password=std::env::var("HELLOCAR_AP_PASSWORD").map_err(|_|"HELLOCAR_AP_PASSWORD required for the vendor hotspot")?;
         let client=std::env::var("HELLOCAR_CLIENT_IP").unwrap_or_else(|_|{let o:Ipv4Addr=owner.parse().unwrap_or(Ipv4Addr::new(0,0,0,0));let o=o.octets();format!("{}.{}.{}.{}",o[0],o[1],o[2],o[3].saturating_add(1))});
@@ -535,6 +554,7 @@ pub fn run(fd:i32)->Result<()>{
 pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let _=fd;Err("radio worker requires Linux/Unix".into())}}
 
 #[cfg(test)]mod tests{use super::*;
+    #[test]fn ifconfig_ipv4_parse(){assert_eq!(parse_ifconfig_ipv4("p2p-wlan0-0 Link encap:Ethernet HWaddr AA:BB\n          inet addr:192.168.161.1 Bcast:192.168.161.255 Mask:255.255.255.0").as_deref(),Some("192.168.161.1"));assert_eq!(parse_ifconfig_ipv4("wlan0: flags=4163\n        inet 192.168.43.10  netmask 255.255.255.0").as_deref(),Some("192.168.43.10"));assert_eq!(parse_ifconfig_ipv4("inet6 addr: fe80::1/64").as_deref(),None);}
     fn sdp_record(uuid:&str,protocol:&str)->String{format!("Service RecHandle: 0x10011\nService Class ID List:\n UUID 128: {uuid}\nProtocol Descriptor List:\n{protocol}\n")}
     #[test]fn hotspot_requires_target_interface_ipv4_and_prefix(){
         let mut addresses=json!([{"ifname":"other0","addr_info":[{"family":"inet","local":"192.168.49.1","prefixlen":24}]},{"ifname":"wlan0","addr_info":[]}]);
