@@ -46,3 +46,36 @@ it is read, not created or modified.
 - No cross-compile target added yet (`armv7-unknown-linux-gnueabihf`); code is `#![cfg(unix)]`
   and builds on x86_64 Linux (WSL) with the existing test suite: 54/54 lib tests pass.
 - Verified only as `cargo check` / `cargo test --lib` on x86_64; no on-car run yet.
+
+## Cross-compile (x86_64 Linux host -> armv7-unknown-linux-gnueabihf)
+
+Build host: home-ai (Ubuntu 24.04, x86_64). The car runs Debian 12 glibc 2.36 sysroot (`hicar-sysroot`),
+so the binary must not require symbols newer than 2.36.
+
+```sh
+# 1) Rust target (rsproxy mirror was used on home-ai)
+RUSTUP_DIST_SERVER=https://rsproxy.cn rustup target add armv7-unknown-linux-gnueabihf --toolchain stable
+# 2) Cross gcc + armhf libc headers
+sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+# 3) Debian 12 armhf glibc 2.36 sysroot for linking
+#    (Ubuntu's cross libc is 2.39 -> "GLIBC_2.39 not found" on the car sysroot)
+curl -O https://security.debian.org/debian-security/pool/updates/main/g/glibc/libc6_2.36-9+deb12u15_armhf.deb
+curl -O https://security.debian.org/debian-security/pool/updates/main/g/glibc/libc6-dev_2.36-9+deb12u15_armhf.deb
+mkdir -p ~/armhf-sysroot && cd ~/armhf-sysroot
+dpkg-deb -x ../libc6_2.36-9+deb12u15_armhf.deb . && dpkg-deb -x ../libc6-dev_2.36-9+deb12u15_armhf.deb .
+# 4) Build
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
+S=$HOME/armhf-sysroot
+export RUSTFLAGS="-C link-arg=-B$S/usr/lib/arm-linux-gnueabihf/ -C link-arg=-Wl,--sysroot=$S"
+cargo build --release --target armv7-unknown-linux-gnueabihf
+```
+
+Notes:
+- `-B <dir>` + `-Wl,--sysroot` are both needed: Ubuntu's cross gcc ignores `--sysroot` alone for its
+  multiarch libc search and still links `/usr/arm-linux-gnueabihf/lib/libc.so.6` (2.39). `-B` redirects
+  crt/libc startfile search to the Debian sysroot and `ld --sysroot` resolves the libc.so linker script's
+  absolute `/lib/...` paths inside it.
+- Result: `target/armv7-unknown-linux-gnueabihf/release/hellocar` (ELF 32-bit ARM, needs GLIBC <= 2.34),
+  sha256 `bc1b7e8a981c20214f5d36ecb5db12c8b9e562991f4f49a88e3b0f736de0b4f0` (1,228,036 bytes).
+  Smoke-tested with qemu-arm + the Debian 12 glibc 2.36 sysroot: `--help` / `--version` OK.
+- If crates.io is slow: `cargo --config 'source.crates-io.replace-with="rsproxy-sparse"' --config 'source.rsproxy-sparse.registry="sparse+https://rsproxy.cn/index/"' ...`.
