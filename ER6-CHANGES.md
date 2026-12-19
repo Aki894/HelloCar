@@ -16,11 +16,16 @@ and SDP from the bundled `hicar-rfcomm/` crate (same git tree as `LF2023/hicar-r
 | `hicar-rfcomm/` | user-space TS 07.10 / SDP crate (frame codec, SDP server/client, RFCOMM server/client sessions, L2CAP socket FFI) |
 | `src/hicar/user_rfcomm.rs` | new: bridge threads between L2CAP and the backend's stream fds — `dial()` (client role: PSM 3 connect + ClientSession handshake + byte pump over a socketpair), `start_listeners()` (SDP server PSM 1 + RFCOMM listener PSM 3; one socketpair per accepted DLC, stream selected by DLCI: `channel*2` = control, `(channel+1)*2` = business), `SdpQuery` (client SDP query replacing `sdptool`) |
 | `src/hicar/radio.rs` | removed `rfcomm_socket`/`rfcomm_ready`/sdptool `SdpQuery`/`rfcomm_channel`; `activate()` starts user-space listeners instead of BlueZ `ProfileManager1.RegisterProfile`; reconnect/business dials use `user_rfcomm::dial`; `poll_inbound()` forwards accepted DLCs to the backend as `rfcomm` events; `hotspot()` reads the **vendor P2P-GO hotspot** (iw / sysfs / ip) instead of creating an AP via NetworkManager |
+| `src/hicar/le_adv.rs` | new (unix): raw-HCI legacy LE advertising fallback — `HCI_LE_Set_Advertising_Parameters` (ADV_IND, 100 ms, public addr, all 3 channels) / `Set_Advertising_Data` / `Set_Advertising_Enable` sent over an `AF_BLUETOOTH` `SOCK_RAW` HCI socket with Cmd Complete/Status checking; payload built to match BlueZ `bt_ad_generate()` (Service Data 0xFDEE=beacon payload, Complete Local Name `HelloCar`, Flags 0x06; 28 bytes) |
 | `src/hicar/session.rs` | `Offer::parse` relaxed: owner/client must be in the same private /24 (was hard-coded `192.168.49.x`), frequency any 5 GHz value (was `5745` only) |
 
-Still uses BlueZ (D-Bus) for: `AgentManager1` pairing agent, `LEAdvertisingManager1`
-advertisement, `Adapter1` properties/address, `Device1` properties, and the raw HCI
-`mgmt` socket for bondable/connectable settings.
+Still uses BlueZ (D-Bus) for: `AgentManager1` pairing agent, `Adapter1` properties/address,
+`Device1` properties, and the raw HCI `mgmt` socket for bondable/connectable settings.
+
+LE advertising: `activate()` still tries BlueZ `LEAdvertisingManager1.RegisterAdvertisement`
+first and, if that fails, falls back to `le_adv::start_advertising()` (see above); the fallback
+is stopped in `cleanup()`. Log lines: `[radio] LE advertising via BlueZ unavailable: ...; trying raw HCI LE advertising`
+then `[radio] raw HCI LE advertising enabled (28 bytes)` or `[radio] raw HCI LE advertising failed: ...`.
 
 ## New environment/config inputs
 
@@ -34,17 +39,18 @@ it is read, not created or modified.
 
 ## Known limitations / to verify on the car
 
-- **SDP PSM 1 conflict**: BlueZ 5 `bluetoothd` runs its own SDP server on L2CAP PSM 1.
-  Our user-space SDP server also wants PSM 1 (`hellocar: SDP PSM 1 listen failed: ...`
-  is logged and the rest keeps running). Needs either a BlueZ patch/disable or a
-  record-registration path; not resolved yet.
-- **LE advertising** still goes through BlueZ `LEAdvertisingManager1`, which on
-  Linux 4.4 may lack mgmt "Add Advertising" (>= 4.12); check `SupportedInstances` on the
-  car (M2 output) and fall back to raw HCI LE advertising if needed.
+- **SDP**: resolved by registering the FE35/FE36 ServiceRecords (with `ServiceRecord` XML, no
+  `Channel` option) through BlueZ `ProfileManager1.RegisterProfile`; BlueZ's own SDP server on
+  PSM 1 answers the queries and does not open a kernel RFCOMM socket. Our user-space SDP server
+  is no longer started (`sdp_loop` kept for reference).
+- **LE advertising**: on Linux 4.4 BlueZ 5.66 registers no `LEAdvertisingManager1` (it needs mgmt
+  `Add Advertising`, >= 4.12), so the BlueZ path fails and the raw-HCI `le_adv` fallback takes
+  over. Verified only by unit tests + compile so far; the connectable `ADV_IND` on hci0 and the
+  phone seeing `HelloCar` still need on-car confirmation.
 - Client-side TS 07.10 TX is credit-gated with plain 120-byte chunking (the iAP2-specific
   message-boundary handling of the author's bridge is not ported; HiCar may need its own).
 - No cross-compile target added yet (`armv7-unknown-linux-gnueabihf`); code is `#![cfg(unix)]`
-  and builds on x86_64 Linux (WSL) with the existing test suite: 54/54 lib tests pass.
+  and builds on x86_64 Linux with the existing test suite: 57/57 lib tests pass.
 - Verified only as `cargo check` / `cargo test --lib` on x86_64; no on-car run yet.
 
 ## Cross-compile (x86_64 Linux host -> armv7-unknown-linux-gnueabihf)
@@ -76,7 +82,7 @@ Notes:
   crt/libc startfile search to the Debian sysroot and `ld --sysroot` resolves the libc.so linker script's
   absolute `/lib/...` paths inside it.
 - Result: `target/armv7-unknown-linux-gnueabihf/release/hellocar` (ELF 32-bit ARM, needs GLIBC <= 2.34),
-  sha256 `bc1b7e8a981c20214f5d36ecb5db12c8b9e562991f4f49a88e3b0f736de0b4f0` (1,228,036 bytes).
+  sha256 `6a0613bea19635a24b5a7de0d336620a6e73333d3686c34bb0d8c7f117ec924a` (1,219,844 bytes; includes er6-consumer + le_adv).
   Smoke-tested with qemu-arm + the Debian 12 glibc 2.36 sysroot: `--help` / `--version` OK.
 - If crates.io is slow: `cargo --config 'source.crates-io.replace-with="rsproxy-sparse"' --config 'source.rsproxy-sparse.registry="sparse+https://rsproxy.cn/index/"' ...`.
 

@@ -12,6 +12,8 @@ pub mod live;
 pub mod uplink;
 #[cfg(unix)]
 pub mod user_rfcomm;
+#[cfg(unix)]
+pub mod le_adv;
 pub mod radio;
 pub mod backend;
 #[cfg(unix)]

@@ -149,7 +149,7 @@ pub fn differential(v:&Value)->Result<Value>{
 
 #[cfg(unix)]mod linux{
 use super::*;
-use super::super::user_rfcomm::{Dial, Incoming, Listeners, SdpQuery as UserSdpQuery, dial, start_listeners};
+use super::super::user_rfcomm::{Dial, Incoming, Listeners, SdpQuery as UserSdpQuery, dial, start_listeners};use super::super::le_adv;
 use libloading::Library;
 use std::{ffi::{c_char,c_int,c_long,c_void,CStr,CString},io::{self,Read},mem,os::fd::{AsRawFd,FromRawFd,OwnedFd},path::Path,process::Command,ptr,time::{Duration,Instant}};
 const PROPERTIES:&str="org.freedesktop.DBus.Properties";
@@ -356,7 +356,7 @@ impl State{
 
 #[derive(Serialize)]struct Offer{ssid:String,bssid:String,password:String,owner_ip:String,client_ip:String,frequency:u32,port:u16}
 /* user-space RFCOMM/SDP bridge: see hicar::user_rfcomm (hicar-rfcomm crate) */
-struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,advertisement:bool,restore_connectable:bool,restore_bondable:bool,activated:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,listeners:Option<Listeners>,business_connect:Option<(Dial,Instant)>,sdp_query:Option<UserSdpQuery>,control_connect:Option<(Dial,Instant,String)>}
+struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,advertisement:bool,restore_connectable:bool,restore_bondable:bool,activated:bool,le_adv:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,listeners:Option<Listeners>,business_connect:Option<(Dial,Instant)>,sdp_query:Option<UserSdpQuery>,control_connect:Option<(Dial,Instant,String)>}
 impl Radio{
     fn call(&mut self,d:&str,p:&str,i:&str,m:&str,a:Vec<Arg>,timeout:Duration)->Result<Vec<Arg>>{self.bus.call(&mut self.state,&mut self.ipc,d,p,i,m,a,timeout)}
     fn bluez(&mut self,p:&str,i:&str,m:&str,a:Vec<Arg>)->Result<Vec<Arg>>{self.call("org.bluez",p,i,m,a,Duration::from_secs(5))}
@@ -435,7 +435,14 @@ impl Radio{
         let p=self.c.adapter.clone();
         match self.bluez(&p,"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])]){
             Ok(_)=>{self.advertisement=true;}
-            Err(e)=>eprintln!("[radio] LE advertising unavailable (continuing without it): {e}"),
+            Err(e)=>{
+                eprintln!("[radio] LE advertising via BlueZ unavailable: {e}; trying raw HCI LE advertising");
+                let adv=le_adv::build_adv_data("HelloCar",&self.state.payload);
+                match le_adv::start_advertising(self.index()?,&adv){
+                    Ok(_)=>{self.le_adv=true;eprintln!("[radio] raw HCI LE advertising enabled ({} bytes)",adv.len());}
+                    Err(e2)=>eprintln!("[radio] raw HCI LE advertising failed: {e2}"),
+                }
+            }
         }
         self.activated=true;
         if let Some(peer)=self.state.wake_peer.clone(){self.reconnect_allowed=self.property("org.bluez",&peer,"org.bluez.Device1","Paired").ok().and_then(|v|v.boolean())==Some(true);}Ok(())
@@ -498,7 +505,7 @@ impl Radio{
     }
     fn index(&self)->Result<u16>{self.c.adapter.rsplit("hci").next().ok_or("invalid adapter")?.parse().map_err(|_|"invalid adapter index".into())}
     fn setting(&self,opcode:u16,mask:u32,enabled:bool,timeout:Duration)->Result<()>{let result=mgmt(self.index()?,opcode,&[u8::from(enabled)],timeout)?;if result.len()<4||(u32::from_le_bytes(result[..4].try_into().unwrap())&mask!=0)!=enabled{return Err("controller setting not applied".into());}Ok(())}
-    fn cleanup(&mut self,handoff:bool){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;if let Some(l)=self.listeners.take(){l.stop();}
+    fn cleanup(&mut self,handoff:bool){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;if let Some(l)=self.listeners.take(){l.stop();}if self.le_adv{self.le_adv=false;if let Ok(i)=self.index(){let _=le_adv::stop_advertising(i);}}
         let registrations=[(self.advertisement,self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","UnregisterAdvertisement",format!("{ROOT}/advertisement")),(self.profile,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/profile")),(self.business,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/business")),(self.agent,"/org/bluez".into(),"org.bluez.AgentManager1","UnregisterAgent",format!("{ROOT}/agent"))];
         self.advertisement=false;self.profile=false;self.business=false;self.agent=false;self.activated=false;
         for (active,p,i,m,arg) in registrations{if active{let _=self.call("org.bluez",&p,i,m,vec![path(&arg)],Duration::from_millis(500));}}
@@ -530,7 +537,7 @@ pub fn run(fd:i32)->Result<()>{
     let until=Instant::now()+Duration::from_secs(15);let config=loop{if let Some(v)=ipc.receive()?{break v;}if Instant::now()>until{return Err("missing private radio configuration".into());}std::thread::sleep(Duration::from_millis(10));};
     let c:Config=serde_json::from_value(config.clone()).map_err(|_|"invalid radio configuration")?;validate(&c)?;
     let state=State{selection:Selection::new(&c)?,payload:beacon(&c.model,c.sequence)?,power:c.tx_power,instance:0,stopped:false,closing:false,slots:BTreeSet::new(),origin:Instant::now(),wake_peer:c.peer.as_ref().or(c.reconnect_peer.as_ref()).map(|p|format!("{}/dev_{}",c.adapter,p.to_ascii_uppercase().replace(':',"_")))};
-    let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,advertisement:false,restore_connectable:false,restore_bondable:false,activated:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,listeners:None,business_connect:None,sdp_query:None,control_connect:None};
+    let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,advertisement:false,restore_connectable:false,restore_bondable:false,activated:false,le_adv:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,listeners:None,business_connect:None,sdp_query:None,control_connect:None};
     let result=(||{
         let address=radio.prepare()?;radio.ipc.send(&json!({"id":config.get("id"),"ok":true,"ready":true,"address":address,"offer":radio.offer}),None)?;
         loop{
