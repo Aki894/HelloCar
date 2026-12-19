@@ -8,14 +8,24 @@
 //!
 //! Stages are logged as `[consumer] stage ...` lines (stdout -> consumer.log):
 //!   listening, receiver_connected, config, video=prerolled/playing/error,
-//!   display=stopped (return_to_car), recording=stopped, session=end.
-//! The video pipeline stage is also reported to HelloCar as a kind 129
-//! {"type":"display-status","stage":...} feedback record.
+//!   display=stopped, recording=stopped, session=end.
+//! Video pipeline stages come from GStreamer's own bus messages
+//! (`gst-launch-1.0 -m`, prints "Got message ... (state-changed) ..." lines);
+//! they are also reported to HelloCar as kind 129
+//! {"type":"display-status","stage":...} feedback records. Actual visible
+//! output on the head-unit screen still requires the owner's eyes.
 //!
-//! Recording is opt-in (--record DIR) and bounded: --record-max-mb (default 64),
-//! --record-max-secs (default 300), --record-min-free-mb (default 256). Files
-//! are created 0600 in a 0700 directory; recording stops automatically when a
-//! cap is reached or free space falls below the reserve.
+//! `return_to_car` (kind 8) keeps the original car UI on top: the video sink is
+//! stopped, input forwarding is disabled and video/input stay locked until an
+//! explicit resume signal (a kind 6 fence from HelloCar or Source active=true).
+//! A keyframe request is sent at most once per recovery cycle (a kind 6 fence
+//! never triggers another keyframe request).
+//!
+//! Recording is opt-in (--record DIR) and bounded across reconnects: the
+//! counters persist for the process lifetime, existing file sizes count, each
+//! write checks the remaining budget first, and recording stops when a cap is
+//! reached, free space falls below the reserve, or free space cannot be read.
+//! Files are created 0600 in a 0700 directory.
 
 use hicar_consumer::*;
 use std::fs::{File, OpenOptions};
@@ -30,15 +40,28 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// `-m` prints GStreamer bus messages; `-q` must NOT be used because it also
+/// suppresses those messages (gst-launch.c PRINT macro).
 const DEFAULT_VIDEO_CMD: &str =
-    "gst-launch-1.0 -q fdsrc ! video/x-h264,stream-format=byte-stream ! h264parse ! \
+    "gst-launch-1.0 -m fdsrc ! video/x-h264,stream-format=byte-stream ! h264parse ! \
      ducatih264decvpe ! videoconvert ! waylandsink sync=false";
 const DEFAULT_AUDIO_CMD: &str =
     "aplay -q -D default -f S16_LE -r 44100 -c 2 -t raw -";
+const VIDEO_PENDING_LIMIT: usize = 256 * 1024;
+const RESTART_INTERVAL: Duration = Duration::from_secs(2);
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: i32) {
     SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+fn set_nonblocking_fd(fd: i32) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
 }
 
 struct Args {
@@ -58,7 +81,7 @@ struct Args {
 fn usage() {
     println!("hicar-consumer {} — ER6 consumer for HelloCar media.sock", env!("CARGO_PKG_VERSION"));
     println!("Usage: hicar-consumer [--live-socket /run/hellocar/media.sock] [--record DIR]");
-    println!("  --video-cmd CMD     video pipeline (default: gst-launch ... waylandsink; empty disables)");
+    println!("  --video-cmd CMD     video pipeline (default: gst-launch -m ...; keep -m and no -q)");
     println!("  --audio-cmd CMD     audio pipeline (default: aplay -D default ...; empty disables)");
     println!("  --no-video / --no-audio   disable that sink");
     println!("  --touch-dev PATH    evdev touch device (default /dev/input/event5)");
@@ -66,9 +89,9 @@ fn usage() {
     println!("  --touch-area MINX,MINY,MAXX,MAXY   raw touch range (default 0,0,959,1279)");
     println!("  --no-input          do not open touch/key devices");
     println!("  --record DIR        debug recording (off by default); bounded by the limits below");
-    println!("  --record-max-mb N   recording byte cap (default 64)");
+    println!("  --record-max-mb N   recording byte cap (default 64; counts across reconnects)");
     println!("  --record-max-secs N recording time cap (default 300)");
-    println!("  --record-min-free-mb N  stop recording when free space drops below N MB (default 256)");
+    println!("  --record-min-free-mb N  stop recording below N MB free (or when free space is unknown; default 256)");
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -130,7 +153,9 @@ fn send_fb(fb: &Arc<Mutex<UnixStream>>, rec: &[u8]) {
     }
 }
 
-/// Bounded debug recorder (P1-4). Created only when --record DIR is given.
+/// Bounded debug recorder (P1-4). One instance lives for the whole consumer
+/// process so byte/time budgets persist across receiver reconnects; existing
+/// target files count toward the byte budget. Created only with --record DIR.
 struct Recorder {
     dir: PathBuf,
     max_bytes: u64,
@@ -151,18 +176,26 @@ impl Recorder {
             eprintln!("[consumer] cannot create record dir {dir}: {e}");
         }
         let _ = std::fs::set_permissions(&dirp, std::fs::Permissions::from_mode(0o700));
-        Recorder {
+        let existing = |name: &str| std::fs::metadata(dirp.join(name)).map(|m| m.len()).unwrap_or(0);
+        let written = existing("video.h264").saturating_add(existing("audio.s16le"));
+        let mut r = Recorder {
             dir: dirp,
             max_bytes: max_mb.max(1).saturating_mul(1024 * 1024),
             max_secs: max_secs.max(1),
             min_free_bytes: min_free_mb.saturating_mul(1024 * 1024),
             first_write: None,
-            written: 0,
+            written,
             last_free_check: None,
             video: None,
             audio: None,
             stopped: None,
+        };
+        if r.written >= r.max_bytes {
+            let bytes = r.written;
+            r.stopped = Some("limit_bytes");
+            println!("[consumer] stage recording=stopped reason=limit_bytes bytes={bytes}");
         }
+        r
     }
     fn open(file: &Path) -> Option<File> {
         let f = OpenOptions::new().create(true).append(true).mode(0o600).open(file).ok()?;
@@ -186,6 +219,8 @@ impl Recorder {
         self.video = None;
         self.audio = None;
     }
+    /// Pre-write checks: time cap, byte cap, disk reserve (unknown disk = stop),
+    /// and lazy file open.
     fn check(&mut self, now: Instant) -> bool {
         if self.stopped.is_some() {
             return false;
@@ -202,9 +237,14 @@ impl Recorder {
         }
         if self.last_free_check.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
             self.last_free_check = Some(now);
-            if let Some(free) = Self::free_bytes(&self.dir) {
-                if free < self.min_free_bytes {
+            match Self::free_bytes(&self.dir) {
+                Some(free) if free < self.min_free_bytes => {
                     self.stop("low_disk");
+                    return false;
+                }
+                Some(_) => {}
+                None => {
+                    self.stop("disk_unknown");
                     return false;
                 }
             }
@@ -221,6 +261,11 @@ impl Recorder {
     }
     fn write(&mut self, video: bool, data: &[u8]) {
         if !self.check(Instant::now()) {
+            return;
+        }
+        if self.written.saturating_add(data.len() as u64) > self.max_bytes {
+            // A single record would exceed the remaining budget: stop before writing it.
+            self.stop("limit_bytes");
             return;
         }
         if self.first_write.is_none() {
@@ -243,9 +288,19 @@ impl Drop for Recorder {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SinkWrite {
+    Ok,
+    /// Video pipe is backed up beyond the pending limit; caller should restart.
+    Blocked,
+    /// Pipe closed / spawn failed.
+    Failed,
+}
+
 /// One child pipeline with a stdin pipe (gst-launch / aplay reading from stdin).
-/// stdout is parsed for GStreamer pipeline state lines so display readiness is
-/// observable and reported back to HelloCar.
+/// stdin is non-blocking and buffered so a stalled child can never block the
+/// media loop. For the video sink, stdout is parsed for GStreamer's own bus
+/// messages (`-m`): state-changed / error / eos lines.
 struct ProcSink {
     name: &'static str,
     cmd: String,
@@ -253,6 +308,7 @@ struct ProcSink {
     fb: Arc<Mutex<UnixStream>>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    pending: Vec<u8>,
 }
 
 impl ProcSink {
@@ -261,7 +317,7 @@ impl ProcSink {
             println!("[consumer] {name} sink disabled");
             return None;
         }
-        let mut s = ProcSink { name, cmd: cmd.to_string(), envs: envs.to_vec(), fb, child: None, stdin: None };
+        let mut s = ProcSink { name, cmd: cmd.to_string(), envs: envs.to_vec(), fb, child: None, stdin: None, pending: Vec::new() };
         s.restart();
         Some(s)
     }
@@ -282,11 +338,15 @@ impl ProcSink {
             Ok(mut ch) => {
                 let pid = ch.id();
                 self.stdin = ch.stdin.take();
+                if let Some(s) = self.stdin.as_ref() {
+                    set_nonblocking_fd(s.as_raw_fd());
+                }
                 if let Some(out) = ch.stdout.take() {
                     let name = self.name;
                     let fb = self.fb.clone();
                     thread::spawn(move || {
                         let reader = BufReader::new(out);
+                        let mut last: Option<GstStage> = None;
                         for line in reader.lines() {
                             let Ok(line) = line else { break };
                             let l = line.trim();
@@ -294,20 +354,28 @@ impl ProcSink {
                                 continue;
                             }
                             println!("[consumer] [{name}] {l}");
-                            if l.contains("Pipeline is PREROLLED") {
-                                println!("[consumer] stage {name}=prerolled");
-                                if name == "video" {
-                                    send_fb(&fb, &display_feedback("prerolled"));
-                                }
-                            } else if l.contains("Setting pipeline to PLAYING") {
-                                println!("[consumer] stage {name}=playing");
-                                if name == "video" {
-                                    send_fb(&fb, &display_feedback("playing"));
-                                }
-                            } else if l.starts_with("ERROR") || l.contains("ERROR:") {
-                                println!("[consumer] stage {name}=error");
-                                if name == "video" {
-                                    send_fb(&fb, &display_feedback("error"));
+                            if name == "video" {
+                                if let Some(stage) = classify_gst_line(l) {
+                                    if last != Some(stage) {
+                                        last = Some(stage);
+                                        match stage {
+                                            GstStage::Prerolled => {
+                                                println!("[consumer] stage video=prerolled");
+                                                send_fb(&fb, &display_feedback("prerolled"));
+                                            }
+                                            GstStage::Playing => {
+                                                println!("[consumer] stage video=playing");
+                                                send_fb(&fb, &display_feedback("playing"));
+                                            }
+                                            GstStage::Error => {
+                                                println!("[consumer] stage video=error");
+                                                send_fb(&fb, &display_feedback("error"));
+                                            }
+                                            GstStage::Eos => {
+                                                println!("[consumer] stage video=eos");
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -329,11 +397,11 @@ impl ProcSink {
             let _ = ch.wait();
         }
         self.stdin = None;
+        self.pending.clear();
     }
     fn stop(&mut self) {
         self.kill();
     }
-    /// True while the child process is running; reaps an exited child.
     fn alive(&mut self) -> bool {
         let Some(ch) = self.child.as_mut() else { return false };
         match ch.try_wait() {
@@ -341,16 +409,47 @@ impl ProcSink {
                 println!("[consumer] stage {}_pipeline=exit status={status}", self.name);
                 self.child = None;
                 self.stdin = None;
+                self.pending.clear();
                 false
             }
             Ok(None) => true,
             Err(_) => true,
         }
     }
-    fn write(&mut self, data: &[u8]) -> bool {
-        match self.stdin.as_mut() {
-            Some(s) => s.write_all(data).is_ok(),
-            None => false,
+    /// Non-blocking write of `data` into the child's stdin. Bytes that do not
+    /// fit stay in `pending` (video only, bounded); a blocked audio pipe drops
+    /// the pending audio so it can never stall the loop or grow unbounded.
+    fn write(&mut self, data: &[u8]) -> SinkWrite {
+        let Some(s) = self.stdin.as_ref() else { return SinkWrite::Failed };
+        let fd = s.as_raw_fd();
+        self.pending.extend_from_slice(data);
+        loop {
+            if self.pending.is_empty() {
+                return SinkWrite::Ok;
+            }
+            let n = unsafe { libc::write(fd, self.pending.as_ptr() as *const libc::c_void, self.pending.len()) };
+            if n > 0 {
+                self.pending.drain(..n as usize);
+                continue;
+            }
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                match e.kind() {
+                    std::io::ErrorKind::WouldBlock => break,
+                    std::io::ErrorKind::Interrupted => continue,
+                    _ => return SinkWrite::Failed,
+                }
+            }
+            return SinkWrite::Failed;
+        }
+        if self.name == "audio" {
+            self.pending.clear();
+            return SinkWrite::Ok;
+        }
+        if self.pending.len() > VIDEO_PENDING_LIMIT {
+            SinkWrite::Blocked
+        } else {
+            SinkWrite::Ok
         }
     }
 }
@@ -361,7 +460,7 @@ impl Drop for ProcSink {
     }
 }
 
-fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Mutex<UnixStream>>, stop: Arc<AtomicBool>) {
+fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Mutex<UnixStream>>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut f = match File::open(&dev) {
             Ok(f) => f,
@@ -386,6 +485,13 @@ fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Mutex<UnixStream>>, stop: A
             if f.read_exact(&mut b).is_err() {
                 break;
             }
+            if !enabled.load(Ordering::Relaxed) {
+                // Input forwarding disabled (return_to_car / inactive source):
+                // drop contact state so nothing stale is sent on resume.
+                st = TouchState::new();
+                last = None;
+                continue;
+            }
             let (k, c, v) = decode_event(&b);
             if let Some((x, y, down)) = st.feed(k, c, v) {
                 let (nx, ny) = if down { area.normalize(x, y) } else { (0.0, 0.0) };
@@ -400,7 +506,7 @@ fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Mutex<UnixStream>>, stop: A
     });
 }
 
-fn spawn_key(dev: String, fb: Arc<Mutex<UnixStream>>, stop: Arc<AtomicBool>) {
+fn spawn_key(dev: String, fb: Arc<Mutex<UnixStream>>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut f = match File::open(&dev) {
             Ok(f) => f,
@@ -423,6 +529,9 @@ fn spawn_key(dev: String, fb: Arc<Mutex<UnixStream>>, stop: Arc<AtomicBool>) {
             if f.read_exact(&mut b).is_err() {
                 break;
             }
+            if !enabled.load(Ordering::Relaxed) {
+                continue;
+            }
             let (k, c, v) = decode_event(&b);
             if k == 1 && v == 1 {
                 if let Some(code) = map_key(c) {
@@ -436,7 +545,7 @@ fn spawn_key(dev: String, fb: Arc<Mutex<UnixStream>>, stop: Arc<AtomicBool>) {
 }
 
 /// Serve one HelloCar receiver connection until EOF/error or shutdown.
-fn serve(args: &Args, stream: UnixStream) {
+fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
     println!("[consumer] receiver connected");
     println!("[consumer] stage receiver_connected");
     let fb = match stream.try_clone() {
@@ -452,15 +561,12 @@ fn serve(args: &Args, stream: UnixStream) {
     ];
     let mut video = ProcSink::new("video", &args.video_cmd, &env_pairs, fb.clone());
     let mut audio = ProcSink::new("audio", &args.audio_cmd, &env_pairs, fb.clone());
-    let mut recorder = args
-        .record
-        .as_ref()
-        .map(|d| Recorder::new(d, args.record_max_mb, args.record_max_secs, args.record_min_free_mb));
     let touch_stop = Arc::new(AtomicBool::new(false));
     let key_stop = Arc::new(AtomicBool::new(false));
+    let input_enabled = Arc::new(AtomicBool::new(true));
     if !args.no_input {
-        spawn_touch(args.touch_dev.clone(), args.touch_area, fb.clone(), touch_stop.clone());
-        spawn_key(args.key_dev.clone(), fb.clone(), key_stop.clone());
+        spawn_touch(args.touch_dev.clone(), args.touch_area, fb.clone(), touch_stop.clone(), input_enabled.clone());
+        spawn_key(args.key_dev.clone(), fb.clone(), key_stop.clone(), input_enabled.clone());
     }
 
     let mut buf: Vec<u8> = Vec::new();
@@ -468,29 +574,33 @@ fn serve(args: &Args, stream: UnixStream) {
     let mut audio_on = true;
     let mut n_video = 0u64;
     let mut n_audio = 0u64;
-    // Display recovery state: the decoder must (re)start on a usable IDR.
+    // Display state: after return_to_car (or an inactive source) the video sink
+    // and input forwarding stay locked until an explicit resume signal.
+    let mut video_allowed = true;
     let mut video_key_ok = false;
-    let mut video_wanted = video.is_some();
+    let mut keyframe_requested = false;
+    let mut source_active: Option<bool> = None;
     let mut next_video_restart = Instant::now();
     let mut stream = stream;
     loop {
         if SHUTDOWN.load(Ordering::Relaxed) {
             break;
         }
-        // Pipeline health: restart a crashed/exited video pipeline (rate-limited)
-        // and request a fresh keyframe from HelloCar.
-        if let Some(p) = video.as_ref() {
-            let exiting = video_wanted && p.child.is_some();
-            if exiting {
-                let now = Instant::now();
-                if now >= next_video_restart {
-                    let p = video.as_mut().unwrap();
-                    if !p.alive() {
+        // Pipeline health: restart an exited video pipeline (rate-limited) and
+        // request a fresh keyframe once per recovery cycle.
+        if video_allowed {
+            if let Some(p) = video.as_mut() {
+                if p.child.is_some() && p.alive() == false {
+                    let now = Instant::now();
+                    if now >= next_video_restart {
                         println!("[consumer] stage video=pipeline_exited_restart");
                         p.restart();
                         video_key_ok = false;
-                        next_video_restart = now + Duration::from_secs(2);
-                        send_fb(&fb, &keyframe_feedback());
+                        next_video_restart = now + RESTART_INTERVAL;
+                        if !keyframe_requested {
+                            send_fb(&fb, &keyframe_feedback());
+                            keyframe_requested = true;
+                        }
                     }
                 }
             }
@@ -528,27 +638,46 @@ fn serve(args: &Args, stream: UnixStream) {
                     if let Some(r) = recorder.as_mut() {
                         r.write(true, &data);
                     }
+                    if !video_allowed {
+                        // Locked (return_to_car / inactive source): keep receiving
+                        // but never restart the video pipeline here.
+                        continue;
+                    }
                     let Some(p) = video.as_mut() else { continue };
                     if !video_key_ok {
                         if !idr {
                             continue; // decoder must start at a keyframe
                         }
                         video_key_ok = true;
-                        if !video_wanted {
-                            video_wanted = true;
-                        }
+                        keyframe_requested = false;
                         if !p.alive() && Instant::now() >= next_video_restart {
                             p.restart();
-                            next_video_restart = Instant::now() + Duration::from_secs(2);
+                            next_video_restart = Instant::now() + RESTART_INTERVAL;
                         }
                         println!("[consumer] stage video=keyframe");
                     }
-                    if !p.write(&data) {
-                        println!("[consumer] stage video=pipeline_write_failed_restart");
-                        p.restart();
-                        video_key_ok = false;
-                        next_video_restart = Instant::now() + Duration::from_secs(2);
-                        send_fb(&fb, &keyframe_feedback());
+                    match p.write(&data) {
+                        SinkWrite::Ok => {}
+                        SinkWrite::Blocked => {
+                            println!("[consumer] stage video=pipeline_blocked_restart");
+                            p.restart();
+                            video_key_ok = false;
+                            next_video_restart = Instant::now() + RESTART_INTERVAL;
+                            if !keyframe_requested {
+                                send_fb(&fb, &keyframe_feedback());
+                                keyframe_requested = true;
+                            }
+                        }
+                        SinkWrite::Failed => {
+                            println!("[consumer] stage video=pipeline_write_failed_restart");
+                            p.restart();
+                            video_key_ok = false;
+                            next_video_restart = Instant::now() + RESTART_INTERVAL;
+                            if !keyframe_requested {
+                                send_fb(&fb, &keyframe_feedback());
+                                keyframe_requested = true;
+                            }
+                        }
                     }
                 }
                 Record::Audio { data, .. } => {
@@ -562,14 +691,42 @@ fn serve(args: &Args, stream: UnixStream) {
                                 println!("[consumer] stage audio=pipeline_exited_restart");
                                 p.restart();
                             }
-                            if !p.write(&data) {
+                            if p.write(&data) == SinkWrite::Failed {
                                 println!("[consumer] stage audio=pipeline_write_failed_restart");
                                 p.restart();
                             }
                         }
                     }
                 }
-                Record::Source { active } => println!("[consumer] source active={active}"),
+                Record::Source { active } => {
+                    println!("[consumer] source active={active}");
+                    if active {
+                        if source_active == Some(false) {
+                            // Explicit resume signal after an inactive source.
+                            video_allowed = true;
+                            input_enabled.store(true, Ordering::Relaxed);
+                            println!("[consumer] stage source=resumed");
+                            if !keyframe_requested {
+                                send_fb(&fb, &keyframe_feedback());
+                                keyframe_requested = true;
+                                println!("[consumer] stage video=keyframe_requested");
+                            }
+                        }
+                        source_active = Some(true);
+                    } else if source_active != Some(false) {
+                        source_active = Some(false);
+                        video_allowed = false;
+                        video_key_ok = false;
+                        keyframe_requested = false;
+                        input_enabled.store(false, Ordering::Relaxed);
+                        if let Some(p) = video.as_mut() {
+                            p.stop();
+                        }
+                        send_fb(&fb, &touch_feedback(0.0, 0.0, false));
+                        send_fb(&fb, &display_feedback("stopped"));
+                        println!("[consumer] stage source=inactive display=stopped");
+                    }
+                }
                 Record::AudioCtl { on, flags } => {
                     println!("[consumer] audio ctl on={on} flags={flags}");
                     audio_on = on;
@@ -580,26 +737,37 @@ fn serve(args: &Args, stream: UnixStream) {
                     }
                 }
                 Record::VideoFence => {
-                    // HelloCar asks the consumer to await a new keyframe.
+                    // HelloCar is recovering and will wait for a keyframe itself;
+                    // never answer a fence with another keyframe request.
                     println!("[consumer] stage video=fence");
+                    if !video_allowed {
+                        // A fence is also an explicit resume signal (the receiver
+                        // has already resumed this projection).
+                        video_allowed = true;
+                        input_enabled.store(true, Ordering::Relaxed);
+                        println!("[consumer] stage video=resume_fence");
+                    }
                     video_key_ok = false;
-                    video_wanted = video.is_some();
+                    keyframe_requested = true;
                     if let Some(p) = video.as_mut() {
                         p.restart();
-                        next_video_restart = Instant::now() + Duration::from_secs(2);
+                        next_video_restart = Instant::now() + RESTART_INTERVAL;
                     }
-                    send_fb(&fb, &keyframe_feedback());
                 }
                 Record::MicCtl(d) => println!("[consumer] mic ctl {}", String::from_utf8_lossy(&d)),
                 Record::ReturnToCar => {
                     // Phone returned to the native car UI: release the video
-                    // overlay so the original cockpit UI is visible again.
+                    // overlay, stop forwarding input and lock both until an
+                    // explicit resume signal (fence / Source active=true).
                     println!("[consumer] stage display=stopped reason=return_to_car");
+                    video_allowed = false;
                     video_key_ok = false;
-                    video_wanted = false;
+                    keyframe_requested = false;
+                    input_enabled.store(false, Ordering::Relaxed);
                     if let Some(p) = video.as_mut() {
                         p.stop();
                     }
+                    send_fb(&fb, &touch_feedback(0.0, 0.0, false));
                     send_fb(&fb, &display_feedback("stopped"));
                 }
                 Record::Other { kind, flags, data } => {
@@ -611,11 +779,11 @@ fn serve(args: &Args, stream: UnixStream) {
     // Release input and sinks for this session.
     touch_stop.store(true, Ordering::SeqCst);
     key_stop.store(true, Ordering::SeqCst);
+    input_enabled.store(false, Ordering::Relaxed);
     send_fb(&fb, &touch_feedback(0.0, 0.0, false));
     send_fb(&fb, &display_feedback("stopped"));
     drop(video);
     drop(audio);
-    drop(recorder);
     println!("[consumer] stage session=end video={n_video} audio={n_audio}");
 }
 
@@ -646,6 +814,11 @@ fn main() {
         }
     };
     let _ = listener.set_nonblocking(true);
+    // One recorder for the process: budgets persist across receiver reconnects.
+    let mut recorder = args
+        .record
+        .as_ref()
+        .map(|d| Recorder::new(d, args.record_max_mb, args.record_max_secs, args.record_min_free_mb));
     println!("[consumer] listening on {} (waiting for HelloCar receiver)", args.live_socket);
     println!("[consumer] stage listening path={}", args.live_socket);
     loop {
@@ -655,7 +828,7 @@ fn main() {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                serve(&args, stream);
+                serve(&args, stream, &mut recorder);
                 if SHUTDOWN.load(Ordering::Relaxed) {
                     break;
                 }
@@ -670,5 +843,6 @@ fn main() {
             }
         }
     }
+    drop(recorder);
     println!("[consumer] stage consumer=stopped");
 }

@@ -335,7 +335,9 @@ def run(binary):
         pairing.send_radio({'event':'rfcomm','stream':'control','device':'/mock/new-phone','address':pairing.peer,'initiator':False},handed.fileno())
         handed.close();remote.sendall(nearby_frame(0,b'NEGOTIATE'))
         pairing.wait(lambda:('radio','open-business') in pairing.trace)
-        assert pairing.event('target_selected')[-1]['address']==pairing.peer
+        # P0-2: device identifiers are redacted in every emitted log line.
+        assert pairing.event('target_selected')[-1]['address']=='xx:xx:xx:xx:xx:xx'
+        assert all(pairing.peer not in json.dumps(e) and pairing.peer.replace(':','_') not in json.dumps(e) for e in pairing.events)
     finally:
         if remote:remote.close()
         pairing.close()
@@ -469,7 +471,8 @@ def run(binary):
         restarted.wait(lambda: bool(restarted.event('ready')))
         restarted.authenticate()
         restarted.wait(lambda: bool(restarted.event('target_selected')))
-        assert restarted.event('target_selected')[-1]['address'] == restarted.peer
+        assert restarted.event('target_selected')[-1]['address'] == 'xx:xx:xx:xx:xx:xx'
+        assert all(restarted.peer not in json.dumps(e) for e in restarted.events)
         assert restarted.process.poll() is None
     finally:
         restarted.close()

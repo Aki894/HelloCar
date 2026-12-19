@@ -2,10 +2,24 @@
 //! RFCOMM authentication transport EOF does not revoke a successful projection.
 use super::Result;
 
+/// Mask device-unique identifiers (MAC addresses and BlueZ dev_XX paths) in log lines.
+pub fn redact_log(text:&str)->String{
+    fn mac_at(s:&[u8])->bool{if s.len()<17{return false;}for k in 0..6{let p=k*3;if !(s[p].is_ascii_hexdigit()&&s[p+1].is_ascii_hexdigit()){return false;}if k<5&&s[p+2]!=b':'{return false;}}true}
+    fn dev_at(s:&[u8])->bool{if s.len()<20||&s[..4]!=b"dev_"{return false;}for k in 0..6{let p=4+k*3;if !(s[p].is_ascii_hexdigit()&&s[p+1].is_ascii_hexdigit()){return false;}if k<5&&s[p+2]!=b'_'{return false;}}true}
+    let b=text.as_bytes();let mut out=Vec::with_capacity(b.len());let mut i=0;
+    while i<b.len(){
+        if mac_at(&b[i..]){out.extend_from_slice(b"xx:xx:xx:xx:xx:xx");i+=17;continue;}
+        if dev_at(&b[i..]){out.extend_from_slice(b"dev_xx_xx_xx_xx_xx_xx");i+=20;continue;}
+        out.push(b[i]);i+=1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 #[cfg(unix)]
 mod unix {
 use super::super::{crypto::{Crypto,wipe},hex,unhex,json as strict,wire::{Decoder,Format,Frame}};
 use super::Result;
+use super::redact_log;
 use serde_json::{Value,json};
 use std::{collections::{BTreeMap,VecDeque},io::{Read,Write,ErrorKind},net::{Ipv4Addr,TcpListener,TcpStream},
     os::{fd::{OwnedFd,AsRawFd,FromRawFd},unix::{net::UnixStream,process::CommandExt}},
@@ -16,7 +30,9 @@ static STOP:AtomicBool=AtomicBool::new(false);
 static HANDOFF:AtomicBool=AtomicBool::new(false);
 extern "C" fn stop(_:i32){STOP.store(true,Ordering::Relaxed);}
 extern "C" fn handoff(_:i32){HANDOFF.store(true,Ordering::Relaxed);STOP.store(true,Ordering::Relaxed);}
-fn event(name:&str,epoch:u64){println!("{}",json!({"event":name,"session_epoch":epoch}));}
+fn event(name:&str,epoch:u64){emit(json!({"event":name,"session_epoch":epoch}));}
+/// Print a log line with device-unique identifiers redacted.
+fn emit(v:Value){println!("{}",redact_log(&v.to_string()));}
 fn safe_failure(value:&str)->&'static str{
     match value{
         "auth_failed"=>"auth_failed","auth_identity"=>"auth_identity","auth_generation"=>"auth_generation",
@@ -127,16 +143,17 @@ impl AudioServices{
 fn mac(s:&str)->Result<String>{let p:Vec<_>=s.split(':').collect();if p.len()!=6||p.iter().any(|s|s.len()!=2||!s.bytes().all(|b|b.is_ascii_hexdigit())){return Err("invalid peer address".into());}Ok(s.to_ascii_uppercase())}
 struct Config{model:String,identity:PathBuf,library:PathBuf,store:PathBuf,interface:String,live:PathBuf,audio_binary:PathBuf,
     adapter:String,peer:Option<String>,reconnect_peer:Option<String>,excluded:Vec<String>,pair:bool,pair_seconds:u64,sequence:u8,duration:u64,power:i16,channel:u16,
-    managed_handoff:bool,test:bool,fds:[Option<i32>;3],test_ip:Option<Ipv4Addr>,test_port:Option<u16>}
+    managed_handoff:bool,test:bool,test_preauth:bool,fds:[Option<i32>;3],test_ip:Option<Ipv4Addr>,test_port:Option<u16>}
 impl Config{
     fn parse(args:&[String])->Result<Self>{
         let mut c=Self{model:"00040A00".into(),identity:"/var/lib/hellocar/identity.json".into(),
             library:std::env::var_os("HELLOCAR_AUTH_LIBRARY").map(PathBuf::from).unwrap_or_else(||"/usr/local/lib/hellocar/libhellocar_hichain.so".into()),store:"/var/lib/hellocar/keys".into(),
             interface:String::new(),live:"/run/hellocar/media.sock".into(),audio_binary:std::env::var_os("HELLOCAR_AUDIO_BINARY").map(PathBuf::from).unwrap_or_else(||"/usr/bin/ffmpeg".into()),adapter:"/org/bluez/hci0".into(),
-            peer:None,reconnect_peer:None,excluded:vec![],pair:false,pair_seconds:120,sequence:0,duration:0,power:11,channel:23,managed_handoff:false,test:false,fds:[None;3],test_ip:None,test_port:None};
+            peer:None,reconnect_peer:None,excluded:vec![],pair:false,pair_seconds:120,sequence:0,duration:0,power:11,channel:23,managed_handoff:false,test:false,test_preauth:false,fds:[None;3],test_ip:None,test_port:None};
         let mut i=0;while i<args.len(){let name=args[i].as_str();i+=1;
-            if matches!(name,"--pair"|"--test-mode"|"--managed-handoff"|"--managed"|"--allow-incoming"|"--reply-control"|"--reply-identity"|"--dmsdp-options"|"--audio"){
+            if matches!(name,"--pair"|"--test-mode"|"--test-preauth"|"--managed-handoff"|"--managed"|"--allow-incoming"|"--reply-control"|"--reply-identity"|"--dmsdp-options"|"--audio"){
                 if name=="--managed-handoff"{c.managed_handoff=true;}
+                if name=="--test-preauth"{c.test_preauth=true;}
                 if name=="--pair"{c.pair=true;if args.get(i).is_some_and(|v|!v.starts_with("--")){c.pair_seconds=args[i].parse().map_err(|_|"invalid pairing duration")?;i+=1;}}
                 if name=="--test-mode"{c.test=true;}continue;}
             let value=args.get(i).ok_or("missing HiCar option value")?;i+=1;
@@ -163,7 +180,7 @@ impl Config{
             // Only the radio socket is mandatory in test mode: omitted session/media fds make the owner spawn the real workers (loader/spawn regression tests).
             if c.fds[0].is_none()||c.test_ip!=Some(Ipv4Addr::LOCALHOST)||!c.test_port.is_some_and(|p|(1024..=65532).contains(&p)){return Err("mock backend requires a private radio socket and loopback listeners".into());}
             let mut f:Vec<_>=c.fds.iter().flatten().copied().collect();let count=f.len();f.sort();f.dedup();if f.len()!=count{return Err("mock descriptors must be distinct".into());}
-        }else if c.fds.iter().any(Option::is_some)||c.test_ip.is_some()||c.test_port.is_some(){return Err("private mock descriptors require explicit test mode".into());}
+        }else if c.fds.iter().any(Option::is_some)||c.test_ip.is_some()||c.test_port.is_some()||c.test_preauth{return Err("private mock descriptors require explicit test mode".into());}
         if !c.test&&(c.interface.is_empty()||c.interface=="end0"||c.interface.len()>15||!c.interface.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b))){return Err("wireless interface required".into());}
         for path in [&c.identity,&c.library,&c.store,&c.live,&c.audio_binary]{if !path.is_absolute()||path.as_os_str().len()>4096{return Err("absolute bounded backend paths required".into());}}
         Ok(c)
@@ -297,9 +314,19 @@ fn listener(local:Ipv4Addr,port:u16)->Result<TcpListener>{
         ||unsafe{libc::bind(raw,&address as *const _ as *const _,std::mem::size_of_val(&address) as _)}!=0||unsafe{libc::listen(raw,4)}!=0{return Err("cannot bind HiCar listener".into());}
     Ok(TcpListener::from(fd))
 }
+/// P1-1 admission: `None` = reject; `Some(false)` = allowed on the already bound
+/// (or offered) address; `Some(true)` = first channel bound a DHCP-learned address.
+fn admit_peer(offered:Ipv4Addr,local:Ipv4Addr,bound:&mut bool,peer:&mut Ipv4Addr,source:Ipv4Addr,authenticated:bool)->Option<bool>{
+    if !authenticated{return None;}
+    if *bound{return if source==*peer{Some(false)}else{None};}
+    if source==*peer{*bound=true;return Some(false);}
+    if source.octets()[..3]==local.octets()[..3]&&source!=local&&source.octets()[3]!=0&&source.octets()[3]!=255{
+        let _=offered;*peer=source;*bound=true;Some(true)
+    }else{None}
+}
 struct Owner{config:Config,radio:Radio,worker:Rpc,media:Option<Rpc>,mock_media:Option<i32>,channels:Vec<Channel>,listeners:Vec<TcpListener>,
     offer:Value,address:String,own:String,local:Ipv4Addr,peer_ip:Ipv4Addr,base:u16,auth:Option<u64>,authenticated:bool,key:Vec<u8>,epoch:u64,
-    audio_services:AudioServices,return_projection:u64,video_set:bool,clock_set:bool,last_stats:Instant,last_poll:Instant,closing:bool,stage_bits:u64}
+    audio_services:AudioServices,return_projection:u64,video_set:bool,clock_set:bool,last_stats:Instant,last_poll:Instant,closing:bool,stage_bits:u64,offered_peer_ip:Ipv4Addr,peer_bound:bool,mock_media_expected:bool}
 impl Owner{
     fn start(config:Config)->Result<Self>{
         // Validate every inherited mock endpoint before opening any real worker.
@@ -309,11 +336,11 @@ impl Owner{
             "pair_seconds":if config.pair{config.pair_seconds}else{0},"channel":config.channel,"tx_power":config.power,"interface":config.interface,
             "adapter":config.adapter,"network":true,"manage_controller":true,"managed_handoff":config.managed_handoff}),Duration::from_secs(25))?;
         let address=mac(text(&prepared,"address")?)?;let offer=prepared["offer"].clone();
-        println!("{}",json!({"event":"stage","stage":"network_ready","ok":true,"detail":"hotspot_offer"}));
         let local=text(&offer,"owner_ip")?.parse::<Ipv4Addr>().map_err(|_|"invalid offered local address")?;let peer_ip=text(&offer,"client_ip")?.parse::<Ipv4Addr>().map_err(|_|"invalid offered peer address")?;
         let base=num(&offer,"port")?.try_into().map_err(|_|"invalid offered TCP port")?;
         if config.test{if local!=Ipv4Addr::LOCALHOST||peer_ip!=Ipv4Addr::LOCALHOST||Some(base)!=config.test_port{return Err("mock radio must use selected loopback listeners".into());}}
         else{let _=super::super::session::Offer::parse(&offer)?;}
+        emit(json!({"event":"stage","stage":"network_ready","ok":true,"detail":if config.test{"test_offer"}else{"hotspot_offer"}}));
         let seed=format!("{}{}",config.model,address.replace(':',"")).to_ascii_uppercase();let crypto=Crypto::load()?;let own=hex(&crypto.sha256(seed.as_bytes())?).to_ascii_uppercase();
         let mut worker=Rpc::new("session-worker",config.fds[1],IPC)?;
         // Loopback mock offers (test mode) are not a private /24; when the real
@@ -321,24 +348,25 @@ impl Owner{
         let worker_offer=if config.test&&config.fds[1].is_none()&&offer["owner_ip"]=="127.0.0.1"{let mut o=offer.clone();o["owner_ip"]="192.168.49.1".into();o["client_ip"]="192.168.49.2".into();o}else{offer.clone()};
         let ready=worker.call(&json!({"identity":config.identity,"model":config.model,"address":address,"library":config.library,"store":config.store,"offer":worker_offer,"business_channel":config.channel+1}))?;
         if ready["ready"]!=true||ready["wire_identity_sha256"].as_str()!=Some(hex(&crypto.sha256(own.as_bytes())?).as_str()){return Err("private signing identity mismatch".into());}
-        println!("{}",json!({"event":"stage","stage":"session_worker_ready","ok":true,"detail":if config.fds[1].is_some(){"mock"}else{"worker"}}));
+        emit(json!({"event":"stage","stage":"session_worker_ready","ok":true,"detail":if config.fds[1].is_some(){"mock"}else{"worker"}}));
         let mut listeners=vec![];for offset in 0..3{listeners.push(listener(local,base+offset)?);}
-        println!("{}",json!({"event":"stage","stage":"media_listeners_ready","ok":true,"detail":"tcp"}));
+        emit(json!({"event":"stage","stage":"media_listeners_ready","ok":true,"detail":"tcp"}));
         let activated=radio.call(json!({"op":"activate"}),Duration::from_secs(15));
         radio.emit_stages();
         activated?;
         event("ready",0);
+        let preauth=config.test&&config.test_preauth;let mock_media_expected=config.test&&config.fds[2].is_some();
         Ok(Self{mock_media:config.fds[2],config,radio,worker,media:None,channels:vec![],listeners,offer,address,own,local,peer_ip,base,
-            auth:None,authenticated:false,key:vec![],epoch:0,audio_services:AudioServices::default(),return_projection:0,video_set:false,clock_set:false,last_stats:Instant::now(),last_poll:Instant::now(),closing:false,stage_bits:0})
+            auth:None,authenticated:preauth,key:if preauth{vec![3u8;16]}else{vec![]},epoch:0,audio_services:AudioServices::default(),return_projection:0,video_set:false,clock_set:false,last_stats:Instant::now(),last_poll:Instant::now(),closing:false,stage_bits:0,offered_peer_ip:peer_ip,peer_bound:false,mock_media_expected})
     }
     fn next_epoch(&mut self)->Result<()>{self.epoch=self.epoch.checked_add(1).ok_or("projection epoch exhausted")?;self.stage_bits=0;Ok(())}
     /// Emit a staged readiness event at most once per projection epoch.
-    fn emit_stage_once(&mut self,bit:u64,stage:&str,detail:&str,epoch:u64){if self.stage_bits&bit!=0{return;}self.stage_bits|=bit;println!("{}",json!({"event":"stage","stage":stage,"ok":true,"session_epoch":epoch,"detail":detail}));}
+    fn emit_stage_once(&mut self,bit:u64,stage:&str,detail:&str,epoch:u64){if self.stage_bits&bit!=0{return;}self.stage_bits|=bit;emit(json!({"event":"stage","stage":stage,"ok":true,"session_epoch":epoch,"detail":detail}));}
     fn begin_media(&mut self)->Result<Value>{
         if self.media.is_some(){return Err("projection already active".into());}
-        if self.config.test&&self.mock_media.is_none(){return Err("mock media descriptor already consumed".into());}
-        let mut media=Rpc::new("media-worker",self.mock_media.take(),65536)?;let mut config=json!({"key":hex(&self.key),"local_ip":self.local,"peer_ip":self.peer_ip,"live_socket":self.config.live,"audio_binary":self.config.audio_binary});
-        let ready=media.call(&config);wipe_field(&mut config,"key");let ready=ready?;if !self.config.test{self.radio.call(json!({"op":"projection","active":true}),Duration::from_secs(1))?;}self.media=Some(media);self.video_set=false;self.clock_set=false;self.return_projection=0;self.audio_services=AudioServices::default();Ok(ready)
+        if self.mock_media_expected&&self.mock_media.is_none(){return Err("mock media descriptor already consumed".into());}
+        let real_media=!self.mock_media_expected;let mut media=Rpc::new("media-worker",self.mock_media.take(),65536)?;let mut config=json!({"key":hex(&self.key),"local_ip":self.local,"peer_ip":self.peer_ip,"live_socket":self.config.live,"audio_binary":self.config.audio_binary});
+        let ready=media.call(&config);wipe_field(&mut config,"key");let ready=ready?;emit(json!({"event":"stage","stage":"media_worker_ready","ok":true,"detail":if real_media{"worker"}else{"mock"}}));if !self.config.test{self.radio.call(json!({"op":"projection","active":true}),Duration::from_secs(1))?;}self.media=Some(media);self.video_set=false;self.clock_set=false;self.return_projection=0;self.audio_services=AudioServices::default();Ok(ready)
     }
     fn media_call(&mut self,v:Value)->Result<Value>{self.media.as_mut().ok_or("media worker unavailable")?.call(&v)}
     fn auth_close(&mut self){if let Some(generation)=self.auth.take(){let _=self.worker.call(&json!({"op":"auth-close","generation":generation}));}self.authenticated=false;wipe(&mut self.key);self.key.clear();}
@@ -349,7 +377,7 @@ impl Owner{
                 if !matches!(stream,"control"|"business")||self.config.peer.as_ref().is_some_and(|p|p!=&address)||self.config.excluded.contains(&address){return Err("unselected RFCOMM descriptor".into());}
                 let fd=packet.fd.ok_or("missing RFCOMM descriptor")?;
                 if self.channels.len()>=8||self.channels.iter().any(|c|c.radio_stream.as_deref()==Some(stream)){let _=self.radio.call(json!({"op":"release","stream":stream,"device":device}),Duration::from_secs(1));return Ok(());}
-                if self.config.peer.is_none(){self.config.peer=Some(address.clone());println!("{}",json!({"event":"target_selected","address":address,"session_epoch":self.epoch}));}
+                if self.config.peer.is_none(){self.config.peer=Some(address.clone());emit(json!({"event":"target_selected","address":address,"session_epoch":self.epoch}));}
                 let kind=if stream=="business"{Kind::Business}else{Kind::Nearby};
                 if kind==Kind::Business{self.stop_projection();self.auth_close();self.next_epoch()?;self.auth=Some(num(&self.worker.call(&json!({"op":"auth-open"}))?,"generation")?);}
                 let mut channel=Channel::new(fd,kind,self.epoch)?;channel.device=Some(device);channel.radio_stream=Some(stream.into());
@@ -359,7 +387,7 @@ impl Owner{
             Some("request-disconnection")=>{let stream=v["stream"].as_str();let device=v["device"].as_str();for c in &mut self.channels{if c.radio_stream.as_deref()==stream&&c.device.as_deref()==device{c.closing=true;}}},
             Some("reconnect-result")=>{
                 let name=if v["success"]==true{"bluetooth_reconnect_ready"}else{"bluetooth_reconnect_failed"};
-                if let Some(reason)=v["reason"].as_str(){println!("{}",json!({"event":name,"session_epoch":self.epoch,"reason":safe_failure(reason)}));}else{event(name,self.epoch);}
+                if let Some(reason)=v["reason"].as_str(){emit(json!({"event":name,"session_epoch":self.epoch,"reason":safe_failure(reason)}));}else{event(name,self.epoch);}
             },
             Some("stage")=>{println!("{}",v);},
             Some("stopped")=>return Err("radio registration ended".into()),
@@ -370,13 +398,15 @@ impl Owner{
     fn accept(&mut self)->Result<()>{for i in 0..3{for _ in 0..4{
         let (stream,address)=match self.listeners[i].accept(){Ok(v)=>v,Err(e)if e.kind()==ErrorKind::WouldBlock=>break,Err(_)=>return Err("network accept failed".into())};
         let kind=[Kind::Nearby,Kind::Data,Kind::Control][i];
-        // P1-1: accept the offered client IP or any other host in the hotspot /24
-        // (the phone may use DHCP instead of the offered static address); the
-        // actually observed address then becomes the media/HiSight peer address.
+        // P1-1: the first accepted TCP channel binds the session peer address
+        // (the offered client IP, or the actual DHCP address when it lies in the
+        // hotspot /24). Every later channel must come from that same address, so
+        // media and control can never point at different hosts and a second host
+        // on the hotspot cannot join the session.
         let source=match address.ip(){std::net::IpAddr::V4(v)=>v,_=>continue};
-        let same_subnet=source.octets()[..3]==self.local.octets()[..3]&&source!=self.local;
-        if (source!=self.peer_ip&&!same_subnet)||!self.authenticated||self.channels.len()>=8||self.channels.iter().any(|c|c.kind==kind&&(kind!=Kind::Nearby||c.radio_stream.is_none())){continue;}
-        if source!=self.peer_ip{self.peer_ip=source;println!("{}",json!({"event":"peer_ip_learned","session_epoch":self.epoch,"detail":"hotspot_subnet"}));}
+        let Some(changed)=admit_peer(self.offered_peer_ip,self.local,&mut self.peer_bound,&mut self.peer_ip,source,self.authenticated) else {continue};
+        if self.channels.len()>=8||self.channels.iter().any(|c|c.kind==kind&&(kind!=Kind::Nearby||c.radio_stream.is_none())){continue;}
+        if changed{emit(json!({"event":"peer_ip_learned","session_epoch":self.epoch,"detail":"hotspot_subnet"}));}
         if kind==Kind::Control{self.next_epoch()?;}
         let fd:OwnedFd=stream.into();let mut channel=Channel::new(fd,kind,self.epoch)?;
         let opened:Result<()>=(||{if kind==Kind::Nearby{channel.token=Some(num(&self.worker.call(&json!({"op":"open","business":false}))?,"channel")?);}
@@ -410,7 +440,7 @@ impl Owner{
         if c.negotiated{self.emit_stage_once(1,"session_established","dmsdp_negotiated",c.epoch);}
         if let Some(events)=result["events"].as_array(){for e in events{
             if e["microphone_ready"]==true||e["microphone_stopped"]==true||e["audio_ready"]==true||e["audio_stopped"]==true{
-                println!("{}",json!({"event":"hicar_audio_service","service":e["service"].as_str().filter(|n|matches!(*n,"speaker1"|"mic1"|"modemMic"|"modemSpeaker")).unwrap_or("speaker1"),"ready":e["microphone_ready"]==true||e["audio_ready"]==true,"stopped":e["microphone_stopped"]==true||e["audio_stopped"]==true}));
+                emit(json!({"event":"hicar_audio_service","service":e["service"].as_str().filter(|n|matches!(*n,"speaker1"|"mic1"|"modemMic"|"modemSpeaker")).unwrap_or("speaker1"),"ready":e["microphone_ready"]==true||e["audio_ready"]==true,"stopped":e["microphone_stopped"]==true||e["audio_stopped"]==true}));
             }
             if e["return_to_car"]==true{self.media_call(json!({"op":"open-menu"}))?;}
             for command in self.audio_services.apply(e){self.media_call(command)?;}
@@ -451,7 +481,7 @@ impl Owner{
             }
             if matches!(c.kind,Kind::Nearby|Kind::Business|Kind::Data)&&!self.authenticated&&c.created.elapsed()>authentication_timeout(self.config.pair,self.config.pair_seconds){failed=true;reason="authentication_timeout";}
             if !failed&&c.flush().is_err(){eof=true;}
-            if failed||eof||c.closing{if failed{println!("{}",json!({"event":if c.kind==Kind::Control{"control_parse_stopped"}else if c.kind==Kind::Sight{"hisight_parse_stopped"}else if c.kind==Kind::Business{"auth_parse_stopped"}else{"parse_stopped"},"session_epoch":c.epoch,"reason":reason}));}
+            if failed||eof||c.closing{if failed{emit(json!({"event":if c.kind==Kind::Control{"control_parse_stopped"}else if c.kind==Kind::Sight{"hisight_parse_stopped"}else if c.kind==Kind::Business{"auth_parse_stopped"}else{"parse_stopped"},"session_epoch":c.epoch,"reason":reason}));}
                 if matches!(c.kind,Kind::Control|Kind::Sight){self.channels.push(c);self.stop_projection();self.channels.retain(|c|!c.closing);}else{self.release_channel(&mut c,failed);}}
             else{self.channels.push(c);}
         }
@@ -459,8 +489,9 @@ impl Owner{
     }
     fn stats(&mut self,force:bool)->Result<()>{if self.media.is_none()||!force&&self.last_poll.elapsed()<Duration::from_millis(250){return Ok(());}self.last_poll=Instant::now();
         let response=self.media_call(json!({"op":"status"}))?;let state=&response["state"];
-        if state["epoch_video_frames"].as_u64().unwrap_or(0)>0{self.emit_stage_once(2,"media_received","video_frames",self.epoch);}
-        match state["consumer_display"].as_str(){Some("playing")=>self.emit_stage_once(4,"display_ready","pipeline_playing",self.epoch),Some("error")=>{if self.stage_bits&8==0{self.stage_bits|=8;println!("{}",json!({"event":"stage","stage":"display_ready","ok":false,"reason":"pipeline_error","session_epoch":self.epoch}));}},None|Some("none")|Some("stopped")|Some("exit")|Some("prerolled")=>{},_=>{}}
+        let video_this_epoch=state["epoch_video_frames"].as_u64().unwrap_or(0)>0;
+        if video_this_epoch{self.emit_stage_once(2,"media_received","video_frames",self.epoch);}
+        match state["consumer_display"].as_str(){Some("playing") if video_this_epoch=>self.emit_stage_once(4,"display_ready","pipeline_playing_after_video",self.epoch),Some("error")=>{if self.stage_bits&8==0{self.stage_bits|=8;emit(json!({"event":"stage","stage":"display_ready","ok":false,"reason":"pipeline_error","session_epoch":self.epoch}));}},None|Some("none")|Some("stopped")|Some("exit")|Some("prerolled")|Some("playing")=>{},_=>{}}
         if let Some(request)=state["return_projection"].as_u64(){if request!=self.return_projection{
             self.return_projection=request;
             for c in &mut self.channels{if c.kind==Kind::Control&&!c.closing{
@@ -474,8 +505,9 @@ impl Owner{
         // Flush RTSP TEARDOWN while its authenticated worker still exists.
         for c in &mut self.channels{if c.kind==Kind::Sight&&!c.closing{if let Ok(v)=self.worker.call(&json!({"op":"hisight-teardown","session":c.token})){if let Some(w)=v["teardown"].as_str(){if let Ok(w)=unhex(w){let _=c.enqueue(w);}}let _=pending(c,&v);}let until=Instant::now()+Duration::from_millis(150);while !c.output.is_empty()&&Instant::now()<until{let _=c.flush();std::thread::sleep(Duration::from_millis(2));}let _=self.worker.call(&json!({"op":"hisight-close","session":c.token}));c.closing=true;}}
         for c in &mut self.channels{if c.kind==Kind::Control&&!c.closing{if let Ok(v)=self.worker.call(&json!({"op":"dmsdp-stop-audio","session":c.token})){let _=pending(c,&v);let _=c.flush();}let _=self.worker.call(&json!({"op":"dmsdp-close","session":c.token}));c.closing=true;}}
-        if let Some(mut media)=self.media.take(){media.close();if !self.config.test{let _=self.radio.call(json!({"op":"projection","active":false}),Duration::from_secs(1));}println!("{}",json!({"event":"bridge_stats","session_epoch":self.epoch,"active":false,"connected":false,"video_frames":0,"epoch_video_frames":0}));event("hisight_closed",self.epoch);}
+        if let Some(mut media)=self.media.take(){media.close();if !self.config.test{let _=self.radio.call(json!({"op":"projection","active":false}),Duration::from_secs(1));}emit(json!({"event":"bridge_stats","session_epoch":self.epoch,"active":false,"connected":false,"video_frames":0,"epoch_video_frames":0}));event("hisight_closed",self.epoch);}
         self.video_set=false;self.clock_set=false;self.audio_services=AudioServices::default();self.closing=false;
+        self.peer_ip=self.offered_peer_ip;self.peer_bound=false;
     }
     fn run(&mut self)->Result<()>{let started=Instant::now();loop{
         if STOP.load(Ordering::Relaxed)||self.config.duration!=0&&started.elapsed()>=Duration::from_secs(self.config.duration){return Ok(());}
@@ -499,6 +531,45 @@ impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
         for secret in ["123456","my private envelope", "auth_failed\nPIN=123456"]{assert_eq!(safe_failure(secret),"protocol_error");}
         for code in ["auth_failed","auth_identity","auth_parameters","sdp_service","rfcomm_timeout"]{assert_eq!(safe_failure(code),code);}
     }
+    #[test]fn log_lines_redact_macs_and_bluez_device_paths(){
+        let line=json!({"event":"target_selected","address":"AA:BB:CC:DD:EE:FF","path":"/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF","note":"ok"}).to_string();
+        let out=redact_log(&line);
+        assert!(!out.contains("AA:BB")&&!out.contains("AA_BB"),"identifier leaked: {out}");
+        assert!(out.contains("xx:xx:xx:xx:xx:xx")&&out.contains("dev_xx_xx_xx_xx_xx_xx"));
+        assert!(out.contains("\"note\":\"ok\""));
+        // Synthetic identifiers in error/diagnostic text are masked too; non-hex text stays.
+        let synthetic="synthetic device 11:22:33:44:55:66 path dev_11_22_33_44_55_66 failed: short 1:2:3 ok";
+        let masked=redact_log(synthetic);
+        assert!(!masked.contains("11:22")&&!masked.contains("11_22")&&masked.contains("1:2:3")&&masked.contains("ok"));
+    }
+    #[test]fn peer_admission_binds_one_session_peer(){
+        let local=Ipv4Addr::new(192,168,49,1);let offered=Ipv4Addr::new(192,168,49,2);
+        // Offered address binds without an event.
+        let (mut bound,mut peer)=(false,offered);
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,offered,true),Some(false));
+        assert!(bound);
+        // Another host on the hotspot cannot join or move the session peer.
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,49,9),true),None);
+        assert_eq!(peer,offered);
+        // DHCP: the phone uses .23 instead of the offered .2 -> binds once.
+        let (mut bound,mut peer)=(false,offered);
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,49,23),true),Some(true));
+        assert_eq!(peer,Ipv4Addr::new(192,168,49,23));
+        // Subsequent channels must come from .23; offered .2 and .24 are rejected.
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,49,23),true),Some(false));
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,offered,true),None);
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,49,24),true),None);
+        // Outside subnet / local / network / broadcast / unauthenticated rejected.
+        let (mut bound,mut peer)=(false,offered);
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,50,2),true),None);
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,local,true),None);
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,49,0),true),None);
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,49,255),true),None);
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,49,23),false),None);
+        // Next session (stop_projection resets bound/peer to offered) can bind a new DHCP address.
+        let (mut bound,mut peer)=(false,offered);
+        assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,49,40),true),Some(true));
+    }
     #[test]fn authentication_progress_exports_only_known_numeric_metadata(){
         let result=authentication_progress(7,&json!({"operation":3,"message":17,"native_code":-4,"key_ready":true,"pin":"123456","envelope":"private"}));
         assert_eq!(result,json!({"event":"authentication_progress","session_epoch":7,"operation":3,"message":17,"native_code":-4,"authenticated":true}));
@@ -516,8 +587,9 @@ pub fn spawn_selftest()->Result<()>{
         match probe_worker(name,kind){Ok(v)=>{out.insert(name.into(),v);},Err(e)=>{out.insert(name.into(),json!({"ok":false,"error":e}));}}
     }
     let argv:Vec<String>=std::env::args().collect();
-    println!("{}",json!({"event":"spawn_selftest","exe":std::env::current_exe().ok().and_then(|p|p.to_str().map(str::to_owned)),"argv0":argv.first().cloned(),"workers":out}));
-    Ok(())
+    let failed=out.values().any(|v|v["ok"]!=true||v["probe"]!=true);
+    emit(json!({"event":"spawn_selftest","ok":!failed,"exe":std::env::current_exe().ok().and_then(|p|p.to_str().map(str::to_owned)),"argv0":argv.first().cloned(),"workers":out}));
+    if failed{Err("spawn selftest failed: one or more workers did not answer the probe".into())}else{Ok(())}
 }
 fn probe_worker(name:&str,kind:i32)->Result<Value>{
     let (fd,child)=spawn(name,kind)?;
@@ -531,7 +603,7 @@ fn probe_worker(name:&str,kind:i32)->Result<Value>{
             if unsafe{libc::poll(&mut p,1,5000)}<=0{return Err("probe timeout".into());}
             let n=unsafe{libc::recv(raw,buf.as_mut_ptr() as *mut _,buf.len(),0)};
             if n<=0{return Err("probe no reply".into());}
-            serde_json::from_slice(&buf[..n as usize]).map_err(|_|"probe reply invalid".into())
+            validate_probe(name,serde_json::from_slice(&buf[..n as usize]).map_err(|_|"probe reply invalid".to_owned())?)
         }else{
             let dup=dup_fd(raw)?;
             drop(fd);
@@ -541,11 +613,15 @@ fn probe_worker(name:&str,kind:i32)->Result<Value>{
             socket.write_all(&(data.len() as u32).to_be_bytes()).and_then(|_|socket.write_all(&data)).map_err(|_|"probe send failed")?;
             let mut len=[0u8;4];socket.read_exact(&mut len).map_err(|_|"probe reply missing")?;let n=u32::from_be_bytes(len) as usize;if n==0||n>65536{return Err("probe reply size".into());}
             let mut buf=vec![0u8;n];socket.read_exact(&mut buf).map_err(|_|"probe reply truncated")?;
-            serde_json::from_slice(&buf).map_err(|_|"probe reply invalid".into())
+            validate_probe(name,serde_json::from_slice(&buf).map_err(|_|"probe reply invalid".to_owned())?)
         }
     })();
     finish(&mut child,Duration::from_millis(500));
     res
+}
+fn validate_probe(name:&str,v:Value)->Result<Value>{
+    if v["ok"]!=true||v["probe"]!=true||v["worker"].as_str()!=Some(name){return Err(format!("unexpected probe reply from {name}"));}
+    Ok(v)
 }
 fn dup_fd(fd:i32)->Result<OwnedFd>{
     let n=unsafe{libc::fcntl(fd,libc::F_DUPFD_CLOEXEC,3)};if n<0{return Err("probe descriptor dup failed".into());}Ok(unsafe{OwnedFd::from_raw_fd(n)})

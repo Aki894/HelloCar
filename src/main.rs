@@ -24,7 +24,8 @@ fn main() {
         println!("hellocar {}", env!("CARGO_PKG_VERSION")); return;
     }
     if let Err(error) = hellocar::hicar::run(&args) {
-        println!("{}", json!({"event":"hicar_error","detail":error}));
+        let line = json!({"event":"hicar_error","detail":error}).to_string();
+        println!("{}", hellocar::hicar::backend::redact_log(&line));
         std::process::exit(1);
     }
 }

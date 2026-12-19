@@ -8,16 +8,19 @@
 //!   each identified by its DLCI (`server_channel << 1 | 1` for DLCs opened by
 //!   the initiator). Handles SABM/UA/DISC/DM, PN (DLC parameter negotiation),
 //!   MSC, RPN/NSC/Test/FCon echoes, and delivers/accepts UIH data per DLC.
-//!   Outbound data is sent in 120-byte UIH chunks without credit gating (as the
-//!   Perl bridge does: the phone's initial PN k may be 0). Incoming data frames
-//!   consume the credits we granted in our PN response; when fewer than 5
-//!   remain and credit-based flow control was negotiated we grant 15 more.
+//!   Outbound data is credit-gated per DLC and capped by the MTU negotiated in
+//!   the peer's PN (initial credits = PN credits; a PN with 0 credits blocks TX
+//!   until the peer grants credits with a UIH P/F frame, as TS 07.10 requires).
+//!   Incoming data frames consume the credits we granted in our PN response;
+//!   when fewer than 5 remain and credit-based flow control was negotiated we
+//!   grant 15 more.
 //!
 //! * [`ClientSession`] — outbound: the car dials the phone's RFCOMM channel
 //!   (DLCI = channel * 2). Startup: SABM(mux) -> PN command -> SABM(DLCI) ->
-//!   MSC command. Outbound data is credit-gated (120-byte chunks), and each
-//!   received data frame is acknowledged with a 1-credit UIH frame. Credits
-//!   carried by a frame that also has a payload are applied as well.
+//!   MSC command. Outbound data is credit-gated and capped by the MTU the
+//!   peer returns in its PN response (<= 120-byte chunks), and each received
+//!   data frame is acknowledged with a 1-credit UIH frame. Credits carried by
+//!   a frame that also has a payload are applied as well.
 //!
 //! Every received frame must pass structural validation and the FCS check
 //! (2-octet scope for UIH, 3-octet scope for commands, per `ts0710`); frames
@@ -160,15 +163,19 @@ impl Dlc {
 }
 
 fn flush_server(s: &mut ServerSession, out: &mut Vec<Vec<u8>>) {
-    let chunk = s.chunk;
+    let cap = s.chunk;
     for (dlci, dlc) in s.dlcs.iter_mut() {
         if !dlc.established {
             continue;
         }
-        while !dlc.pending_tx.is_empty() {
+        // TS 07.10 credit-based flow control: one frame per credit, and no
+        // frame larger than the MTU negotiated in the peer's PN.
+        let chunk = cap.min(dlc.mtu.max(1) as usize);
+        while !dlc.pending_tx.is_empty() && dlc.tx_credits > 0 {
             let n = dlc.pending_tx.len().min(chunk);
             let part: Vec<u8> = dlc.pending_tx.drain(..n).collect();
             out.push(ts0710::uih(*dlci, false, &part, None));
+            dlc.tx_credits -= 1;
         }
     }
 }
@@ -334,7 +341,12 @@ impl ServerSession {
                         if pn.mtu > 32 && pn.mtu < 1013 {
                             dlc.mtu = pn.mtu;
                         }
-                        dlc.tx_credits = pn.credits as u32;
+                        if m.is_cmd {
+                            dlc.tx_credits = pn.credits as u32;
+                        } else {
+                            // A PN response grants additional transmit credits.
+                            dlc.tx_credits = dlc.tx_credits.saturating_add(pn.credits as u32);
+                        }
                         dlc.flow_on = pn.flow != 0;
                         if m.is_cmd {
                             let v = self.variant;
@@ -396,8 +408,9 @@ fn flush_client(c: &mut ClientSession, out: &mut Vec<Vec<u8>>) {
     if !c.established {
         return;
     }
+    let chunk = c.chunk.min(c.peer_mtu.max(1) as usize);
     while !c.pending_tx.is_empty() && c.tx_credits > 0 {
-        let n = c.pending_tx.len().min(c.chunk);
+        let n = c.pending_tx.len().min(chunk);
         let part: Vec<u8> = c.pending_tx.drain(..n).collect();
         out.push(ts0710::uih(c.dlci, true, &part, None));
         c.tx_credits -= 1;
@@ -416,6 +429,7 @@ pub struct ClientSession {
     pending_tx: Vec<u8>,
     tx_credits: u32,
     chunk: usize,
+    peer_mtu: u16,
     bad_frames: u64,
 }
 
@@ -432,6 +446,7 @@ impl ClientSession {
             pending_tx: Vec::new(),
             tx_credits: 0,
             chunk: CHUNK,
+            peer_mtu: 666,
             bad_frames: 0,
         }
     }
@@ -545,6 +560,9 @@ impl ClientSession {
                         let payload = pn_payload(pn.dlci, pn.flow, pn.ack, pn.mtu, GRANTED_CREDITS);
                         out.push(mcc_frame(true, false, 0x20, &payload));
                     } else {
+                        if pn.mtu > 0 && pn.mtu <= 1013 {
+                            self.peer_mtu = pn.mtu;
+                        }
                         self.tx_credits = self.tx_credits.saturating_add(pn.credits as u32);
                     }
                 }
@@ -577,7 +595,11 @@ mod tests {
     use super::*;
 
     fn phone_pn(dlci: u8, flow: u8, credits: u8) -> Vec<u8> {
-        mcc_frame(false, true, 0x20, &pn_payload(dlci, flow, 0, 666, credits))
+        phone_pn_mtu(dlci, flow, credits, 666)
+    }
+
+    fn phone_pn_mtu(dlci: u8, flow: u8, credits: u8, mtu: u16) -> Vec<u8> {
+        mcc_frame(false, true, 0x20, &pn_payload(dlci, flow, 0, mtu, credits))
     }
 
     fn established_client(channel: u8) -> ClientSession {
@@ -593,7 +615,7 @@ mod tests {
     fn established_server(channel: u8) -> (ServerSession, u8) {
         let mut server = ServerSession::new();
         let dlci = (channel << 1) | 1; // DLC opened by the initiator (phone)
-        let _ = server.feed(&phone_pn(dlci, 0xf0, 0));
+        let _ = server.feed(&phone_pn(dlci, 0xf0, GRANTED_CREDITS));
         let (_, ev) = server.feed(&ts0710::sabm(dlci, true));
         assert_eq!(ev, vec![Event::Established { dlci }]);
         (server, dlci)
@@ -741,7 +763,7 @@ mod tests {
     fn server_answers_pn_and_msc() {
         let mut server = ServerSession::new();
         // Phone sends PN command for dlci 4 with k=0, mtu 666.
-        let pn_cmd = phone_pn(4, 0xf0, 0);
+        let pn_cmd = phone_pn(4, 0xf0, GRANTED_CREDITS);
         let (o, _) = server.feed(&pn_cmd);
         assert_eq!(o.len(), 1);
         let f = ts0710::parse_one(&o[0]).unwrap();
@@ -787,7 +809,7 @@ mod tests {
         // Before any PN/SABM, send to an unknown dlci emits nothing.
         assert!(server.send(4, b"early").is_empty());
         // PN cmd creates the DLC (not established yet): send buffers.
-        let pn_cmd = phone_pn(4, 0xf0, 0);
+        let pn_cmd = phone_pn(4, 0xf0, GRANTED_CREDITS);
         let _ = server.feed(&pn_cmd);
         assert!(server.send(4, b"early").is_empty());
         let (o, ev) = server.feed(&ts0710::sabm(4, true));
@@ -835,8 +857,8 @@ mod tests {
         // Phone opens two DLCs over one multiplexer (e.g. HiCar control + business).
         let dlci_a = (2u8 << 1) | 1; // channel 2 -> dlci 5
         let dlci_b = (3u8 << 1) | 1; // channel 3 -> dlci 7
-        let pn_a = phone_pn(dlci_a, 0xf0, 0);
-        let pn_b = phone_pn(dlci_b, 0xf0, 0);
+        let pn_a = phone_pn(dlci_a, 0xf0, GRANTED_CREDITS);
+        let pn_b = phone_pn(dlci_b, 0xf0, GRANTED_CREDITS);
         let mut out = Vec::new();
         let (o, ev) = server.feed(&pn_a);
         out.extend(o);
@@ -1028,5 +1050,150 @@ mod tests {
         let (o, ev) = server.feed(&sabm[2..]);
         assert_eq!(ev, vec![Event::Established { dlci: 3 }]);
         assert_eq!(o.len(), 2);
+    }
+
+    #[test]
+    fn server_tx_respects_negotiated_credits_and_mtu() {
+        // Re-review P0-1: PN MTU 64 + initial credits 1 -> exactly one frame of
+        // at most 64 bytes, the rest waits for credits granted by UIH P/F.
+        let mut server = ServerSession::new();
+        let dlci = 5u8;
+        let _ = server.feed(&phone_pn_mtu(dlci, 0xf0, 1, 64));
+        let _ = server.feed(&ts0710::sabm(dlci, true));
+        assert_eq!(server.tx_credits(dlci), Some(1));
+        let data: Vec<u8> = (0..250u32).map(|i| (i % 251) as u8).collect();
+        let out = server.send(dlci, &data);
+        assert_eq!(out.len(), 1, "only one credit -> one frame");
+        let f = ts0710::parse_one(&out[0]).unwrap();
+        assert!(f.accepted());
+        assert_eq!(f.payload.len(), 64, "frame must not exceed the negotiated MTU 64");
+        assert_eq!(&f.payload[..], &data[..64]);
+        assert_eq!(server.tx_credits(dlci), Some(0));
+        // No credit -> send() produces nothing, data stays queued.
+        assert!(server.send(dlci, b"").is_empty());
+        let mut received: Vec<u8> = f.payload.clone();
+        // Grant credits one at a time: each yields one frame of <= 64 bytes.
+        for expected_len in [64usize, 64, 58] {
+            let (o, _) = server.feed(&ts0710::uih(dlci, true, &[], Some(1)));
+            assert_eq!(o.len(), 1, "each granted credit releases exactly one frame");
+            let f = ts0710::parse_one(&o[0]).unwrap();
+            assert!(f.accepted());
+            assert_eq!(f.dlci(), dlci);
+            assert!(!f.cr());
+            assert_eq!(f.payload.len(), expected_len);
+            received.extend_from_slice(&f.payload);
+            assert_eq!(server.tx_credits(dlci), Some(0));
+        }
+        assert_eq!(received, data, "reassembled payload equals the queued bytes");
+        // Queue drained: more credits produce nothing.
+        let (o, _) = server.feed(&ts0710::uih(dlci, true, &[], Some(2)));
+        assert!(o.is_empty());
+        assert_eq!(server.tx_credits(dlci), Some(2));
+    }
+
+    #[test]
+    fn server_two_dlcs_gate_independently_and_one_close_keeps_the_other() {
+        let mut server = ServerSession::new();
+        let a = (2u8 << 1) | 1;
+        let b = (3u8 << 1) | 1;
+        // A gets 0 credits and MTU 100; B gets 2 credits and MTU 666.
+        let _ = server.feed(&phone_pn_mtu(a, 0xf0, 0, 100));
+        let _ = server.feed(&phone_pn_mtu(b, 0xf0, 2, 666));
+        let _ = server.feed(&ts0710::sabm(a, true));
+        let _ = server.feed(&ts0710::sabm(b, true));
+        // A is blocked (no credit) while B flows: two 120-byte chunks.
+        let out_a = server.send(a, &[0xaa; 150]);
+        assert!(out_a.is_empty(), "A has no credits");
+        let out_b = server.send(b, &[0xbb; 200]);
+        assert_eq!(out_b.len(), 2);
+        let mut sizes = Vec::new();
+        for f in &out_b {
+            let f = ts0710::parse_one(f).unwrap();
+            assert!(f.accepted());
+            assert_eq!(f.dlci(), b);
+            sizes.push(f.payload.len());
+        }
+        assert_eq!(sizes, vec![120, 80]);
+        assert_eq!(server.tx_credits(b), Some(0));
+        assert_eq!(server.tx_credits(a), Some(0));
+        // One credit for A releases one frame capped at A's MTU 100.
+        let (o, _) = server.feed(&ts0710::uih(a, true, &[], Some(1)));
+        assert_eq!(o.len(), 1);
+        let fa = ts0710::parse_one(&o[0]).unwrap();
+        assert_eq!(fa.dlci(), a);
+        assert_eq!(fa.payload.len(), 100);
+        // Closing A (DISC) leaves B usable; A's pending data is discarded.
+        let (o, ev) = server.feed(&ts0710::disc(a, true));
+        assert_eq!(ev, vec![Event::Closed { dlci: a }]);
+        assert_eq!(o.len(), 1);
+        assert_eq!(ts0710::parse_one(&o[0]).unwrap().kind, Kind::Ua);
+        assert!(server.send(a, b"late").is_empty());
+        // Re-open the same DLCI on the same multiplexer (phone reconnects a channel).
+        let (_, ev) = server.feed(&phone_pn_mtu(a, 0xf0, 1, 80));
+        assert!(ev.is_empty());
+        let (_, ev) = server.feed(&ts0710::sabm(a, true));
+        assert_eq!(ev, vec![Event::Established { dlci: a }]);
+        let reopened = server.send(a, &[0xcc; 150]);
+        assert_eq!(reopened.len(), 1);
+        let fr = ts0710::parse_one(&reopened[0]).unwrap();
+        assert_eq!((fr.dlci(), fr.payload.len()), (a, 80));
+        // B still flows after A's DISC/reopen: its earlier queue is drained, so the
+        // granted credit is banked and pays for the next send.
+        let (o, _) = server.feed(&ts0710::uih(b, true, &[], Some(1)));
+        assert!(o.is_empty());
+        assert_eq!(server.tx_credits(b), Some(1));
+        let out_b2 = server.send(b, b"more");
+        assert_eq!(out_b2.len(), 1);
+        let fb2 = ts0710::parse_one(&out_b2[0]).unwrap();
+        assert_eq!((fb2.dlci(), fb2.payload.as_slice()), (b, &b"more"[..]));
+    }
+
+    #[test]
+    fn server_holds_tx_until_pn_grants_credits() {
+        // PN with 0 credits (some peers do this) must not emit data frames.
+        let (mut server, dlci) = {
+            let mut server = ServerSession::new();
+            let dlci = 5u8;
+            let _ = server.feed(&phone_pn(dlci, 0xf0, 0));
+            let _ = server.feed(&ts0710::sabm(dlci, true));
+            (server, dlci)
+        };
+        assert_eq!(server.tx_credits(dlci), Some(0));
+        assert!(server.send(dlci, b"hello").is_empty());
+        let (o, _) = server.feed(&ts0710::uih(dlci, true, &[], Some(3)));
+        assert_eq!(o.len(), 1);
+        assert_eq!(ts0710::parse_one(&o[0]).unwrap().payload, b"hello");
+        assert_eq!(server.tx_credits(dlci), Some(2));
+    }
+
+    #[test]
+    fn client_tx_respects_peer_mtu_and_credits() {
+        let mut client = established_client(1); // dlci 2
+        // Peer PN response: MTU 64, 2 credits.
+        let pn_rsp = mcc_frame(true, false, 0x20, &pn_payload(2, 0xf0, 0, 64, 2));
+        let (_, _) = client.feed(&pn_rsp);
+        assert_eq!(client.tx_credits(), 2);
+        let data: Vec<u8> = (0..200u32).map(|i| i as u8).collect();
+        let out = client.send(&data);
+        assert_eq!(out.len(), 2);
+        let mut got = Vec::new();
+        for f in &out {
+            let f = ts0710::parse_one(f).unwrap();
+            assert!(f.accepted());
+            assert_eq!(f.payload.len(), 64, "capped by peer MTU 64");
+            got.extend_from_slice(&f.payload);
+        }
+        assert_eq!(client.tx_credits(), 0);
+        let (o, _) = client.feed(&ts0710::uih(2, false, &[], Some(1)));
+        assert_eq!(o.len(), 1);
+        let f = ts0710::parse_one(&o[0]).unwrap();
+        assert_eq!(f.payload.len(), 64);
+        got.extend_from_slice(&f.payload);
+        let (o, _) = client.feed(&ts0710::uih(2, false, &[], Some(1)));
+        assert_eq!(o.len(), 1);
+        let f = ts0710::parse_one(&o[0]).unwrap();
+        assert_eq!(f.payload.len(), data.len() - 192);
+        got.extend_from_slice(&f.payload);
+        assert_eq!(got, data);
     }
 }

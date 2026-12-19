@@ -122,6 +122,21 @@ impl Selection{
 fn business_allowed(slots:&BTreeSet<(String,String)>,selected:&str)->bool{
     slots.contains(&("control".into(),selected.into()))
 }
+/// P1-2: decide a pending business dial. `projection_active`, a missing control
+/// slot or an existing business slot cancel the dial; `ready == false` keeps it
+/// waiting ("business_pending").
+fn business_dial_outcome(ready:bool,projection_active:bool,slots:&BTreeSet<(String,String)>,selected:Option<&str>)->std::result::Result<(),&'static str>{
+    if projection_active{return Err("business_connect");}
+    let Some(selected)=selected else{return Err("business_no_control");};
+    if !business_allowed(slots,selected){return Err("business_no_control");}
+    if slots.iter().any(|(stream,_)|stream=="business"){return Err("business_connect");}
+    if !ready{return Err("business_pending");}
+    Ok(())
+}
+/// P1-2: a control reconnect result is only valid while no projection is active,
+/// no other channel slot exists (a late dial result must not attach to a phone
+/// that connected meanwhile) and the selection still covers the peer.
+fn control_reconnect_allowed(projection_active:bool,slots_empty:bool,selection_allows:bool)->bool{!projection_active&&slots_empty&&selection_allows}
 fn reconnect_failure(error:&str)->&'static str{match error{
     "SDP discovery timed out"=>"sdp_timeout","SDP discovery failed"=>"sdp_failed",
     "SDP must contain one FE35 RFCOMM service"=>"sdp_service","SDP output failed"=>"sdp_output",
@@ -482,16 +497,16 @@ impl Radio{
     }
     fn poll_control(&mut self)->Result<()>{
         if let Some(query)=self.sdp_query.as_mut(){
-            let device=query.device.clone();let allowed=!self.projection_active&&self.state.slots.is_empty()&&self.state.selection.allows(&device,false,self.state.origin.elapsed().as_millis() as u64);
+            let device=query.device.clone();let allowed=control_reconnect_allowed(self.projection_active,self.state.slots.is_empty(),self.state.selection.allows(&device,false,self.state.origin.elapsed().as_millis() as u64));
             if !allowed{self.sdp_query=None;return Ok(());}
             match query.poll(){Ok(None)=>{},Ok(Some(port))=>{let address=query.address.clone();self.sdp_query=None;
                 match dial(&address,port){Ok(fd)=>self.control_connect=Some((fd,Instant::now(),device)),Err(_)=>{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"rfcomm_connect"}),None);}}
             },Err(error)=>{self.sdp_query=None;let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":reconnect_failure(&error)}),None);}}
         }
         if let Some((d,started,peer))=self.control_connect.as_ref(){
-            if self.projection_active||!self.state.slots.is_empty()||!self.state.selection.allows(peer,false,self.state.origin.elapsed().as_millis() as u64){self.control_connect=None;return Ok(());}
+            if !control_reconnect_allowed(self.projection_active,self.state.slots.is_empty(),self.state.selection.allows(peer,false,self.state.origin.elapsed().as_millis() as u64)){self.control_connect=None;return Ok(());}
             if let Some(ready)=d.ready(){let (dial,_,peer)=self.control_connect.take().unwrap();let fd=dial.into_fd();
-                if ready&&self.state.selection.allows(&peer,true,self.state.origin.elapsed().as_millis() as u64){let address=self.state.selection.address(&peer).ok_or("invalid reconnect peer")?;
+                if ready&&control_reconnect_allowed(self.projection_active,self.state.slots.is_empty(),self.state.selection.allows(&peer,true,self.state.origin.elapsed().as_millis() as u64)){let address=self.state.selection.address(&peer).ok_or("invalid reconnect peer")?;
                     self.ipc.send(&json!({"event":"rfcomm","stream":"control","device":peer,"address":address,"initiator":true}),Some(fd.as_raw_fd()))?;self.state.slots.insert(("control".into(),peer));
                     let _=self.ipc.send(&json!({"event":"reconnect-result","success":true}),None);
                 }else{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"rfcomm_timeout"}),None);}
@@ -507,9 +522,21 @@ impl Radio{
         self.business_connect=Some((dial(&peer,port)?,Instant::now()));Ok(())
     }
     fn poll_business(&mut self)->Result<()>{
-        let Some((d,started))=self.business_connect.as_ref()else{return Ok(());};let Some(ready)=d.ready()else{return Ok(());};
-        let (dial,_)=self.business_connect.take().unwrap();let fd=dial.into_fd();if !ready{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"business_connect"}),None);return Ok(());}
-        let device=self.state.selection.selected.clone().ok_or("selected peer missing")?;let address=self.state.selection.address(&device).ok_or("invalid selected peer")?;
+        if self.business_connect.is_none(){return Ok(());}
+        // Cancel a pending dial as soon as it can no longer be valid (control
+        // slot gone, projection active, duplicate business slot, selection lost).
+        let selected=self.state.selection.selected.clone();
+        let fail=|this:&mut Self,reason:&'static str|{this.business_connect=None;let _=this.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":reason}),None);};
+        match business_dial_outcome(false,self.projection_active,&self.state.slots,selected.as_deref()){
+            Err("business_pending")=>{}
+            Err(reason)=>return {fail(self,reason);Ok(())},
+            Ok(())=>{},
+        }
+        let ready={let Some((d,_))=self.business_connect.as_ref()else{return Ok(());};match d.ready(){Some(r)=>r,None=>return Ok(())}};
+        let (dial,_)=self.business_connect.take().unwrap();let fd=dial.into_fd();
+        let selected=self.state.selection.selected.clone();
+        if let Err(reason)=business_dial_outcome(ready,self.projection_active,&self.state.slots,selected.as_deref()){drop(fd);let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":if reason=="business_pending"{"business_connect"}else{reason}}),None);return Ok(());}
+        let device=selected.ok_or("selected peer missing")?;let address=self.state.selection.address(&device).ok_or("invalid selected peer")?;
         self.ipc.send(&json!({"event":"rfcomm","stream":"business","device":device,"address":address,"initiator":true}),Some(fd.as_raw_fd()))?;
         self.state.slots.insert(("business".into(),device));Ok(())
     }
@@ -667,5 +694,33 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
         assert!(s.allows(device,false,1000));
         assert!(!s.allows("02:00:00:00:00:01",false,1000));
         assert_eq!(s.address(device).as_deref(),Some("02:00:00:00:00:01"));
+    }
+    #[test]fn business_dial_outcome_handles_disconnect_and_duplicates(){
+        let dev="/org/bluez/hci0/dev_02_00_00_00_00_01";
+        let mut slots=BTreeSet::new();
+        // No control slot yet -> cannot dial business.
+        assert_eq!(business_dial_outcome(true,false,&slots,Some(dev)),Err("business_no_control"));
+        slots.insert(("control".into(),dev.into()));
+        // Pending dial stays pending while control is present.
+        assert_eq!(business_dial_outcome(false,false,&slots,Some(dev)),Err("business_pending"));
+        assert_eq!(business_dial_outcome(true,false,&slots,Some(dev)),Ok(()));
+        // Control disconnects while the dial is in flight -> cancelled with business_no_control.
+        let mut gone=slots.clone();gone.remove(&("control".into(),dev.into()));
+        assert_eq!(business_dial_outcome(true,false,&gone,Some(dev)),Err("business_no_control"));
+        // Duplicate business connection (slot already present) -> dropped.
+        let mut dup=slots.clone();dup.insert(("business".into(),dev.into()));
+        assert_eq!(business_dial_outcome(true,false,&dup,Some(dev)),Err("business_connect"));
+        // Projection active -> dropped.
+        assert_eq!(business_dial_outcome(true,true,&slots,Some(dev)),Err("business_connect"));
+        // Selection lost -> dropped.
+        assert_eq!(business_dial_outcome(true,false,&slots,None),Err("business_no_control"));
+        assert_eq!(business_dial_outcome(true,false,&slots,Some("/org/bluez/hci0/dev_02_00_00_00_00_02")),Err("business_no_control"));
+    }
+    #[test]fn control_reconnect_result_only_attaches_to_an_empty_session(){
+        // Late dial result while a phone connection already exists / projection active:
+        assert!(!control_reconnect_allowed(true,true,true));
+        assert!(!control_reconnect_allowed(false,false,true));
+        assert!(!control_reconnect_allowed(false,true,false));
+        assert!(control_reconnect_allowed(false,true,true));
     }
 }

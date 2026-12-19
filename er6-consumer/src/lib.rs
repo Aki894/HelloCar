@@ -125,6 +125,53 @@ pub fn display_feedback(stage: &str) -> Vec<u8> {
     feedback_record(&format!("{{\"type\":\"display-status\",\"stage\":\"{stage}\"}}"))
 }
 
+/// Display pipeline stage derived from GStreamer's own bus messages
+/// (`gst-launch-1.0 -m`, without `-q`, prints them to stdout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GstStage {
+    /// Pipeline reached PAUSED after preroll: a decoded buffer reached the sink.
+    Prerolled,
+    /// Pipeline state-changed to PLAYING.
+    Playing,
+    /// Error message on the bus (or gst-launch fatal error line).
+    Error,
+    /// End of stream.
+    Eos,
+}
+
+/// Classify one line of `gst-launch-1.0 -m` output. The structured bus lines look
+/// like `Got message #12 from element "pipeline0" (state-changed): GstMessageState,
+/// old-state=..., new-state=(GstState)PLAYING, ...`; the progress line
+/// `Pipeline is PREROLLED ...` is printed by gst-launch when the pipeline
+/// actually prerolled. Prints from a fake program are NOT accepted as proof by
+/// the test-suite; real GStreamer output is used there.
+pub fn classify_gst_line(line: &str) -> Option<GstStage> {
+    if line.contains("from element \"pipeline0\" (state-changed)") {
+        // GStreamer prints state nick names in lower case: (GstState)paused / (GstState)playing.
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("new-state=(gststate)playing") {
+            return Some(GstStage::Playing);
+        }
+        if lower.contains("new-state=(gststate)paused") {
+            return Some(GstStage::Prerolled);
+        }
+        return None;
+    }
+    if line.contains("from element \"pipeline0\" (error)")
+        || line.starts_with("ERROR:")
+        || line.contains("ERROR: from element")
+    {
+        return Some(GstStage::Error);
+    }
+    if line.contains("from element \"pipeline0\" (eos)") || line.contains("Got EOS from element") {
+        return Some(GstStage::Eos);
+    }
+    if line.contains("Pipeline is PREROLLED") {
+        return Some(GstStage::Prerolled);
+    }
+    None
+}
+
 /// Evdev (armv7 32-bit `input_event`, 16 bytes): type u16 @8, code u16 @10, value i32 @12.
 pub fn decode_event(buf: &[u8; 16]) -> (u16, u16, i32) {
     (
@@ -409,5 +456,28 @@ mod tests {
         b[10..12].copy_from_slice(&53u16.to_le_bytes());
         b[12..16].copy_from_slice(&(0x1234_5678i32).to_le_bytes());
         assert_eq!(decode_event(&b), (3, 53, 0x1234_5678));
+    }
+
+    #[test]
+    fn gst_bus_messages_are_classified() {
+        use crate::{classify_gst_line, GstStage};
+        // Real gst-launch 1.22 -m line shapes (structure string on the same line).
+        // Captured from real gst-launch 1.22+ (`-m`): type name GstMessageStateChanged, lower-case state nicks.
+        let playing = "Got message #56 from element \"pipeline0\" (state-changed): GstMessageStateChanged, old-state=(GstState)paused, new-state=(GstState)playing, pending-state=(GstState)void-pending;";
+        let paused = "Got message #47 from element \"pipeline0\" (state-changed): GstMessageStateChanged, old-state=(GstState)ready, new-state=(GstState)paused, pending-state=(GstState)void-pending;";
+        let upper = "Got message #42 from element \"pipeline0\" (state-changed): GstMessageState, old-state=(GstState)PAUSED, new-state=(GstState)PLAYING;";
+        assert_eq!(classify_gst_line(upper), Some(GstStage::Playing));
+        let err = "Got message #5 from element \"pipeline0\" (error): GstMessageError, gerror=(GError)NULL, debug=(string)NULL;";
+        let eos = "Got message #99 from element \"pipeline0\" (eos): GstMessageEos, ...;";
+        assert_eq!(classify_gst_line(playing), Some(GstStage::Playing));
+        assert_eq!(classify_gst_line(paused), Some(GstStage::Prerolled));
+        assert_eq!(classify_gst_line(err), Some(GstStage::Error));
+        assert_eq!(classify_gst_line(eos), Some(GstStage::Eos));
+        assert_eq!(classify_gst_line("Pipeline is PREROLLED ..."), Some(GstStage::Prerolled));
+        assert_eq!(classify_gst_line("Setting pipeline to PLAYING ..."), None);
+        // State changes of child elements do not count as pipeline readiness.
+        let sink = "Got message #43 from element \"waylandsink0\" (state-changed): GstMessageState, old-state=(GstState)PAUSED, new-state=(GstState)PLAYING;";
+        assert_eq!(classify_gst_line(sink), None);
+        assert_eq!(classify_gst_line("[consumer] random text"), None);
     }
 }

@@ -229,7 +229,7 @@ impl Engine{
             if self.mic_service.is_some(){if self.restart_microphone().is_err(){self.microphone_fault();}else{println!("{}",json!({"event":"microphone_recovered"}));}}
         }
     }
-    fn stop_video(&mut self){self.stop_microphone();self.release_inputs();self.flush_input();self.video=None;self.video_bytes.clear();self.video_open=false;self.video_ended=true;self.input=None;self.input_queue.clear();self.contact=None;self.keys.clear();self.stop_audio();self.link.session(false);}
+    fn stop_video(&mut self){self.consumer_display="none".into();self.stop_microphone();self.release_inputs();self.flush_input();self.video=None;self.video_bytes.clear();self.video_open=false;self.video_ended=true;self.input=None;self.input_queue.clear();self.contact=None;self.keys.clear();self.stop_audio();self.link.session(false);}
     fn command(&mut self,v:&Value)->Result<Value>{match string(v,"op")?{
         "microphone-start"=>{
             let service=v["service"].as_str().unwrap_or("mic1");if !matches!(service,"mic1"|"modemMic"){return Err("invalid microphone service".into());}
@@ -250,6 +250,7 @@ impl Engine{
         },
         "audio-role"=>{let role=v["role"].as_u64().filter(|n|*n==0||*n==3).ok_or("invalid call audio role")? as u8;if self.link.audio_role!=role{self.stop_audio();self.audio=media::Audio::new();self.link.audio_role=role;if role==3{self.link.audio(true);}}},
         "set-video"=>{
+            self.consumer_display="none".into();
             if self.video.is_some(){return Err("video transport already open".into());}
             let video=connect(self.local,self.peer,port(v,"media_port")?,Duration::from_secs(2))?;
             let input_port=if v["input_port"].is_null(){None}else{Some(port(v,"input_port")?)};
