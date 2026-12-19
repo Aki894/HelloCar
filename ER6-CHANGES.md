@@ -109,3 +109,23 @@ Rust (std only, no deps) consumer for HelloCar's `media.sock` (records: u32 LE N
   symbols <= GLIBC_2.34. Unit tests 9/9; fake-receiver smoke test dumped video/audio and logged fence/return_to_car.
 - Not implemented: mic uplink (kind 7 / 130), return_to_car action (logged only), touch mapping for the 800x480-in-960x1280
   layout, mute/volume key sync (ER6 runs its own AudioManager; host_er6.js used am-keysync.sh — not wired here).
+
+## 2026-12-19 Codex 审查修复（P0/P1）
+
+Test counts: hicar-rfcomm 39/39, hellocar lib 64/64, hicar-consumer 10/10 (host x86_64);
+upstream python harnesses pass for codec/session/backend/live/dmsdp/hisight/identity-init.
+armv7 release: hellocar 1,264,900 B sha256 `547b5e52b3180ed8125ead9dc86fc6e91a72b11f88f9d89a6e6a295e0bbe3978`,
+hicar-consumer 664,024 B sha256 `cf2ceea363ae3149ef6cc3fec489db4b1cf93e6f1e16cb3c525a0c46d2629cda`.
+
+| Area | Change |
+|---|---|
+| `hicar-rfcomm/ts0710.rs` | P0-1: UIH FCS over Address+Control only, command FCS over Address+Control+Length (Linux `__fcs`/`__fcs2`, btstack, banma bridge); 2-octet length is `len<<1` LE (`l0=(len&0x7f)<<1, l1=len>>7`, decode `(l0>>1)|(l1<<7)`; Linux `__len16`, btstack, Wireshark), UIH only; `Frame::valid`/`Frame::accepted()`; independent Linux-derived test vectors |
+| `hicar-rfcomm/rfcomm.rs` | P0-1: sessions drop `!accepted()` frames (counted, `bad_frames()`); `ClientSession` applies credits on payload+credit frames; `ServerSession` is a real multiplexer (BTreeMap per DLCI: PN/SABM/etc. per DLC, DISC/DM per DLC or DLCI 0, per-DLC pending TX/chunking, RX credit replenish 15 when <5 under credit flow control, `close_dlc`); `Event` now carries `dlci` |
+| `src/hicar/user_rfcomm.rs` | inbound `conn_worker` handles several DLCIs per L2CAP connection (one bridge stream each; `stream` by `dlci/2`); `start_listeners` binds L2CAP PSM 3 synchronously (bind failure is returned, not just logged); `SdpQuery` keeps `device` (BlueZ path) and `address` (MAC) separately (P1-2) |
+| `src/hicar/radio.rs` | P0-3: `activate()` emits stage events `bluetooth_ready` → `services_ready` → `advertising_ready`; RFCOMM listen / profile registration / advertising failures are fatal (`stage:<stage>:<reason>`); LE advertising falls back to raw HCI and if both fail activation fails; P1-2: reconnect SDP query keyed by device path, dials the stored address; P1-1: `client_ip_for()` validates/derives the offered client address (same /24, not network/broadcast/owner) |
+| `src/hicar/session.rs` | P1-1: `Offer` keeps the hotspot `frequency`; credentials and negotiation (capability role reply + client selection check) use it instead of the hard-coded 5745; tests for 5180/5200/5745/5825 |
+| `src/hicar/backend.rs` | P0-2: worker stdout/stderr dup the owner stdout (hellocar.log) instead of `Stdio::null()`; `stage` events printed; `session_established` (DMSDP negotiated), `media_received` (first video frame), `display_ready` (consumer pipeline stage) emitted once per epoch; P1-3: `worker_command()` re-executes workers through the original loader invocation from /proc/self/cmdline when `current_exe()` is ld.so; hidden `hellocar spawn-selftest`; P1-1: TCP accept also allows any host in the hotspot /24 and learns the actual phone IP; test mode may omit session/media fds to spawn the real workers |
+| `src/hicar/live.rs` | accepts consumer feedback `{"type":"display-status","stage":...}` → `consumer_display` in status; media-worker probe for spawn-selftest |
+| `src/hicar/{cli,session,radio}.rs` | worker probe reply for spawn-selftest |
+| `er6-consumer/src/main.rs` | P0-3: `[consumer] stage ...` lines (listening/receiver_connected/config/video=prerolled|playing|error|keyframe/fence/pipeline_*_restart/display=stopped/recording=stopped/session=end); gst stdout is parsed and reported to HelloCar as display-status feedback; P1-4: recording opt-in with caps `--record-max-mb` 64, `--record-max-secs` 300, `--record-min-free-mb` 256, dir 0700/files 0600, stops on cap/low disk; P1-5: pipeline restart on exit/write failure/fence with rate limit, waits for IDR after restart/fence, sends `keyframe` feedback, `return_to_car` releases the video sink, keeps listening and re-accepts a reconnecting receiver, releases touch on exit, SIGTERM/SIGINT cleanup |
+| `er6-consumer/src/lib.rs` | `display_feedback(stage)` + test |

@@ -79,6 +79,7 @@ pub fn run(args:&[String])->Result<()>{
             send(&value!({"ok":true,"initialized":true,"created":created}))
         },
         Some("run")=>super::backend::run(&args[1..]),
+        Some("spawn-selftest") if args.len()==1=>super::backend::spawn_selftest(),
         Some("media-worker") if args.len()==2=>super::live::run(args[1].parse().map_err(|_|"invalid private socket fd")?),
         Some("radio-worker") if args.len()==2=>super::radio::run(args[1].parse().map_err(|_|"invalid private socket fd")?),
         Some("codec") if args.len()==1=>{while let Some(v)=line(&mut input)?{send(&match codec(&v){Ok(v)=>value!({"ok":true,"result":v}),Err(e)=>value!({"ok":false,"error":e})})?;}Ok(())},

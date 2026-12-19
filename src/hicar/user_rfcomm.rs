@@ -4,16 +4,21 @@
 //! with the `hicar-rfcomm` crate:
 //! - outbound DLCs: kernel L2CAP PSM 3 connect + user-space TS07.10 client
 //!   handshake, then a socketpair stream handed to the backend;
-//! - inbound DLCs: kernel L2CAP PSM 3 listener + user-space TS07.10 server,
-//!   one socketpair stream per accepted connection (stream chosen by DLCI);
-//! - SDP: user-space server on L2CAP PSM 1 (FE35/FE36 + RFCOMM channel) and a
-//!   user-space SDP client query (replaces `/usr/bin/sdptool`).
+//! - inbound DLCs: kernel L2CAP PSM 3 listener + user-space TS07.10 server;
+//!   one L2CAP connection is an RFCOMM multiplexer that may carry several DLCs
+//!   (e.g. control + business); each established DLCI gets its own socketpair
+//!   stream, chosen by DLCI (dlci / 2 = server channel);
+//! - SDP: the BlueZ SDP server answers FE35/FE36 records registered through
+//!   ProfileManager1.RegisterProfile (the legacy user-space PSM 1 server is
+//!   kept for reference only); outbound discovery is a user-space SDP client
+//!   query (replaces /usr/bin/sdptool).
 #![cfg(unix)]
 
 use super::Result;
 use hicar_rfcomm::l2cap;
 use hicar_rfcomm::rfcomm::{ClientSession, Event, ServerSession};
 use hicar_rfcomm::sdp::{build_search_attr_request, parse_channel_from_response, SdpServer};
+use std::collections::BTreeMap;
 use std::io;
 use std::io::Read;
 use std::os::unix::io::{AsRawFd, OwnedFd};
@@ -197,19 +202,19 @@ fn dial_worker(
                         pending.extend(out);
                         for ev in events {
                             match ev {
-                                Event::Established => {
+                                Event::Established { dlci: _ } => {
                                     if !established {
                                         established = true;
                                         let _ = ready.send(Ok(()));
                                     }
                                 }
-                                Event::Data(d) => {
+                                Event::Data { dlci: _, data } => {
                                     if established {
-                                        write_all_fd(sock.as_raw_fd(), &d)
+                                        write_all_fd(sock.as_raw_fd(), &data)
                                             .map_err(|_| "RFCOMM bridge write failed")?;
                                     }
                                 }
-                                Event::Closed => return Ok(()),
+                                Event::Closed { .. } => return Ok(()),
                             }
                         }
                     }
@@ -259,6 +264,10 @@ fn format_mac(bdaddr: &[u8; 6]) -> String {
 
 /// Start the SDP server (PSM 1) and RFCOMM listener (PSM 3) threads.
 pub fn start_listeners(channel: u16) -> Result<Listeners> {
+    // Bind synchronously so the caller learns immediately whether the RFCOMM
+    // (L2CAP PSM 3) listener is actually accepting connections (P0-3).
+    let listener = l2cap::listen_rfcomm().map_err(|e| format!("RFCOMM PSM 3 listen failed: {e}"))?;
+    set_nonblocking(listener.as_raw_fd());
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Incoming>();
     // SDP records are served by the BlueZ SDP server (ProfileManager1 ServiceRecord, no Channel);
@@ -266,7 +275,7 @@ pub fn start_listeners(channel: u16) -> Result<Listeners> {
     let stop_rf = stop.clone();
     thread::Builder::new()
         .name("rfcomm-listen".into())
-        .spawn(move || rfcomm_loop(channel as u8, stop_rf, tx))
+        .spawn(move || rfcomm_loop(listener, channel as u8, stop_rf, tx))
         .map_err(|_| "cannot spawn RFCOMM listener")?;
     Ok(Listeners { rx, stop })
 }
@@ -316,15 +325,7 @@ fn sdp_loop(channel: u16, stop: Arc<AtomicBool>) {
     }
 }
 
-fn rfcomm_loop(channel: u8, stop: Arc<AtomicBool>, tx: mpsc::Sender<Incoming>) {
-    let listener = match l2cap::listen_rfcomm() {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("hellocar: RFCOMM PSM 3 listen failed: {e}");
-            return;
-        }
-    };
-    set_nonblocking(listener.as_raw_fd());
+fn rfcomm_loop(listener: OwnedFd, channel: u8, stop: Arc<AtomicBool>, tx: mpsc::Sender<Incoming>) {
     while !stop.load(Ordering::SeqCst) {
         let mut p = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         if poll_fds(std::slice::from_mut(&mut p), PUMP_POLL_MS) <= 0 {
@@ -354,62 +355,79 @@ fn conn_worker(
 ) -> Result<()> {
     set_nonblocking(l2.as_raw_fd());
     let mut sess = ServerSession::new();
-    let mut bridge: Option<UnixStream> = None;
+    // One L2CAP connection is an RFCOMM multiplexer; every established DLCI gets
+    // its own bridge stream (e.g. control = channel, business = channel + 1).
+    let mut bridges: BTreeMap<u8, (UnixStream, &'static str)> = BTreeMap::new();
     let mut pending: Vec<Vec<u8>> = Vec::new();
-    let mut buf = vec![0u8; 8192];
+    let mut buf = vec![0u8; 16384];
     loop {
         for f in pending.drain(..) {
             send_pkt(&l2, &f).map_err(|_| "RFCOMM transport write failed")?;
         }
-        let mut pfds = [
-            libc::pollfd { fd: l2.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd {
-                fd: bridge.as_ref().map(|b| b.as_raw_fd()).unwrap_or(-1),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        let mut pfds = vec![libc::pollfd { fd: l2.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        for (s, _) in bridges.values() {
+            pfds.push(libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
         poll_fds(&mut pfds, PUMP_POLL_MS);
         if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             loop {
                 match recv_pkt(&l2, &mut buf) {
                     Ok(0) => return Ok(()),
                     Ok(n) => {
+                        let bad_before = sess.bad_frames();
                         let (out, events) = sess.feed(&buf[..n]);
+                        if sess.bad_frames() != bad_before {
+                            eprintln!(
+                                "[rfcomm] dropped {} frame(s) with bad FCS/structure (total {})",
+                                sess.bad_frames() - bad_before,
+                                sess.bad_frames()
+                            );
+                        }
                         pending.extend(out);
                         for ev in events {
                             match ev {
-                                Event::Established => {
-                                    if bridge.is_none() {
-                                        let dlci = sess.active_dlci().unwrap_or(0);
-                                        let ch = dlci / 2;
-                                        let stream = if ch == channel {
-                                            "control"
-                                        } else if ch == channel.saturating_add(1) {
-                                            "business"
-                                        } else {
-                                            return Ok(());
-                                        };
-                                        let (a, b) =
-                                            UnixStream::pair().map_err(|_| "socketpair failed")?;
-                                        let fd: OwnedFd = a.into();
-                                        if tx
-                                            .send(Incoming { fd, address: address.clone(), stream })
-                                            .is_err()
-                                        {
-                                            return Ok(());
-                                        }
-                                        set_nonblocking(b.as_raw_fd());
-                                        bridge = Some(b);
+                                Event::Established { dlci } => {
+                                    if bridges.contains_key(&dlci) {
+                                        continue;
                                     }
+                                    let ch = dlci / 2;
+                                    let stream = if ch == channel {
+                                        "control"
+                                    } else if ch == channel.saturating_add(1) {
+                                        "business"
+                                    } else {
+                                        eprintln!("[rfcomm] ignoring DLCI {dlci} (channel {ch} not offered)");
+                                        pending.extend(sess.close_dlc(dlci));
+                                        continue;
+                                    };
+                                    let (a, b) =
+                                        UnixStream::pair().map_err(|_| "socketpair failed")?;
+                                    let fd: OwnedFd = a.into();
+                                    if tx
+                                        .send(Incoming { fd, address: address.clone(), stream })
+                                        .is_err()
+                                    {
+                                        return Ok(());
+                                    }
+                                    set_nonblocking(b.as_raw_fd());
+                                    eprintln!("[rfcomm] DLC established dlci={dlci} channel={ch} stream={stream}");
+                                    bridges.insert(dlci, (b, stream));
                                 }
-                                Event::Data(d) => {
-                                    if let Some(b) = &bridge {
-                                        write_all_fd(b.as_raw_fd(), &d)
+                                Event::Data { dlci, data } => {
+                                    if let Some((b, _)) = bridges.get(&dlci) {
+                                        write_all_fd(b.as_raw_fd(), &data)
                                             .map_err(|_| "RFCOMM bridge write failed")?;
                                     }
                                 }
-                                Event::Closed => return Ok(()),
+                                Event::Closed { dlci } => {
+                                    if dlci == 0 {
+                                        eprintln!("[rfcomm] multiplexer closed by peer; {} DLC(s) released", bridges.len());
+                                        return Ok(());
+                                    }
+                                    if let Some((_, stream)) = bridges.remove(&dlci) {
+                                        eprintln!("[rfcomm] DLC closed by peer dlci={dlci} stream={stream}");
+                                    }
+                                }
                             }
                         }
                     }
@@ -418,16 +436,23 @@ fn conn_worker(
                 }
             }
         }
-        if let Some(b) = &bridge {
-            if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                let mut s = b;
+        // backend -> RFCOMM for each bridge
+        let mut closed: Vec<u8> = Vec::new();
+        for (i, (dlci, (b, _))) in bridges.iter_mut().enumerate() {
+            let revents = pfds.get(i + 1).map(|p| p.revents).unwrap_or(0);
+            if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let mut s: &UnixStream = b;
                 match s.read(&mut buf) {
-                    Ok(0) => return Ok(()), // backend closed
-                    Ok(n) => pending.extend(sess.send(&buf[..n])),
+                    Ok(0) => closed.push(*dlci), // backend closed its end
+                    Ok(n) => pending.extend(sess.send(*dlci, &buf[..n])),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => return Ok(()),
+                    Err(_) => closed.push(*dlci),
                 }
             }
+        }
+        for dlci in closed {
+            bridges.remove(&dlci);
+            pending.extend(sess.close_dlc(dlci));
         }
     }
 }
@@ -435,24 +460,27 @@ fn conn_worker(
 // ---------- SDP query (replaces /usr/bin/sdptool search --bdaddr A 0xfe35) ----------
 
 pub struct SdpQuery {
-    pub peer: String,
+    /// BlueZ device object path (/org/bluez/hci0/dev_XX_...) used for device
+    /// selection checks.
+    pub device: String,
+    /// Bluetooth address (AA:BB:CC:DD:EE:FF) used for the L2CAP/SDP connection.
+    pub address: String,
     rx: Receiver<Result<u16>>,
     deadline: Instant,
 }
 
 impl SdpQuery {
-    pub fn start(peer: &str, timeout: Duration) -> Result<Self> {
+    pub fn start(device: &str, address: &str, timeout: Duration) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
-        let peer_owned = peer.to_string();
+        let address_owned = address.to_string();
         thread::Builder::new()
             .name("sdp-query".into())
             .spawn(move || {
-                let _ = tx.send(sdp_query_worker(&peer_owned, timeout));
+                let _ = tx.send(sdp_query_worker(&address_owned, timeout));
             })
             .map_err(|_| "cannot spawn SDP query worker")?;
-        Ok(SdpQuery { peer: peer.to_string(), rx, deadline: Instant::now() + timeout })
+        Ok(SdpQuery { device: device.to_string(), address: address.to_string(), rx, deadline: Instant::now() + timeout })
     }
-
     pub fn poll(&mut self) -> Result<Option<u16>> {
         match self.rx.try_recv() {
             Ok(Ok(ch)) => Ok(Some(ch)),
@@ -500,5 +528,40 @@ fn sdp_query_worker(peer: &str, timeout: Duration) -> Result<u16> {
         Ok(Some(ch)) if (1..=30).contains(&ch) => Ok(ch),
         Ok(_) => Err("SDP must contain one FE35 RFCOMM service".into()),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdp_query_keeps_device_path_and_address_separate() {
+        // P1-2 regression: the selection check needs the BlueZ device object
+        // path, while the SDP connection needs the MAC address. They must not
+        // be collapsed into one string.
+        let device = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
+        let address = "AA:BB:CC:DD:EE:FF";
+        let mut q = SdpQuery::start(device, address, Duration::from_millis(80)).unwrap();
+        assert_eq!(q.device, device);
+        assert_eq!(q.address, address);
+        // On a host without Bluetooth the worker fails fast; poll only returns
+        // Ok(None) while pending and Err once it finished or failed.
+        for _ in 0..50 {
+            match q.poll() {
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                _ => break,
+            }
+        }
+    }
+
+    #[test]
+    fn inbound_listener_reports_bind_failure_synchronously() {
+        // On a host without a Bluetooth adapter, binding L2CAP PSM 3 fails and
+        // start_listeners must return Err instead of a silently dead listener.
+        match start_listeners(23) {
+            Ok(_) => { /* a real adapter exists: binding succeeded */ }
+            Err(e) => assert!(e.contains("RFCOMM PSM 3 listen failed"), "unexpected error: {e}"),
+        }
     }
 }

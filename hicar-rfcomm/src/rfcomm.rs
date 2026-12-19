@@ -2,21 +2,45 @@
 //!
 //! Two roles, mirroring the author's ER6 bridge (`linux-platform-er6.pl`):
 //!
-//! * [`ServerSession`] — inbound DLCI from the phone (phone is the RFCOMM
-//!   initiator). Handles SABM/UA/DISC/DM, PN (DLC parameter negotiation),
-//!   MSC, RPN/NSC/Test/FCon echoes, and delivers/accepts UIH data.
-//!   Outbound data is sent in 120-byte UIH chunks without credit gating
-//!   (as the Perl bridge does: the phone's initial PN k may be 0).
+//! * [`ServerSession`] — inbound multiplexer (the phone is the RFCOMM
+//!   initiator, we are the responder). One L2CAP PSM 3 connection carries a
+//!   *multiplexer*: DLCI 0 plus any number of data link connections (DLCs),
+//!   each identified by its DLCI (`server_channel << 1 | 1` for DLCs opened by
+//!   the initiator). Handles SABM/UA/DISC/DM, PN (DLC parameter negotiation),
+//!   MSC, RPN/NSC/Test/FCon echoes, and delivers/accepts UIH data per DLC.
+//!   Outbound data is sent in 120-byte UIH chunks without credit gating (as the
+//!   Perl bridge does: the phone's initial PN k may be 0). Incoming data frames
+//!   consume the credits we granted in our PN response; when fewer than 5
+//!   remain and credit-based flow control was negotiated we grant 15 more.
 //!
 //! * [`ClientSession`] — outbound: the car dials the phone's RFCOMM channel
 //!   (DLCI = channel * 2). Startup: SABM(mux) -> PN command -> SABM(DLCI) ->
 //!   MSC command. Outbound data is credit-gated (120-byte chunks), and each
-//!   received data frame is acknowledged with a 1-credit UIH frame.
+//!   received data frame is acknowledged with a 1-credit UIH frame. Credits
+//!   carried by a frame that also has a payload are applied as well.
+//!
+//! Every received frame must pass structural validation and the FCS check
+//! (2-octet scope for UIH, 3-octet scope for commands, per `ts0710`); frames
+//! that fail are dropped and counted.
 //!
 //! Transport is abstracted: callers feed received L2CAP bytes via `feed()`
 //! and write the returned frames to the L2CAP socket. No kernel RFCOMM needed.
 
 use crate::ts0710::{self, Frame, Kind};
+use std::collections::BTreeMap;
+
+/// Initial credits granted to the peer in a PN response and on replenishment.
+pub const GRANTED_CREDITS: u8 = 15;
+/// Replenish when fewer than this many receive credits remain.
+const RX_REPLENISH_BELOW: u8 = 5;
+const CHUNK: usize = 120;
+/// Drop the receive buffer if a malformed peer stops frame parsing.
+const RX_LIMIT: usize = 65536;
+
+/// Thin wrapper so tests and session code share one MCC construction path.
+fn mcc_frame(cr_addr: bool, is_cmd: bool, mtype: u8, data: &[u8]) -> Vec<u8> {
+    ts0710::mcc(cr_addr, is_cmd, mtype, data)
+}
 
 /// PN negotiation variants (from the Perl bridge's `@PN_VARIANTS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,12 +68,12 @@ pub const PN_VARIANTS: [PnVariant; 7] = [
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// Payload data for the peer application.
-    Data(Vec<u8>),
-    /// The data link (DLCI) became established.
-    Established,
-    /// Peer closed (DISC/DM).
-    Closed,
+    /// Payload data for the peer application on `dlci`.
+    Data { dlci: u8, data: Vec<u8> },
+    /// The data link `dlci` became established.
+    Established { dlci: u8 },
+    /// Peer closed `dlci` (or the multiplexer when `dlci == 0`).
+    Closed { dlci: u8 },
 }
 
 /// Parsed multiplexer control message (UIH on DLCI 0).
@@ -115,31 +139,49 @@ pub fn pn_payload(dlci: u8, flow: u8, ack: u8, mtu: u16, credits: u8) -> Vec<u8>
     v
 }
 
-fn flush_server(s: &mut ServerSession, out: &mut Vec<Vec<u8>>) {
-    let Some(dlci) = s.dlci else { return };
-    if !s.established {
-        return;
-    }
-    while !s.pending_tx.is_empty() {
-        let n = s.pending_tx.len().min(s.chunk);
-        let part: Vec<u8> = s.pending_tx.drain(..n).collect();
-        out.push(ts0710::uih(dlci, false, &part, None));
+// ---------------------------------------------------------------------------
+// Server (acceptor / responder) session with multiple DLCs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Dlc {
+    established: bool,
+    mtu: u16,
+    tx_credits: u32,
+    flow_on: bool,
+    pending_tx: Vec<u8>,
+    rx_credits_left: u8,
+}
+
+impl Dlc {
+    fn new() -> Self {
+        Dlc { established: false, mtu: 666, tx_credits: 0, flow_on: false, pending_tx: Vec::new(), rx_credits_left: 0 }
     }
 }
 
-/// Inbound RFCOMM session (phone initiates; we are the acceptor).
+fn flush_server(s: &mut ServerSession, out: &mut Vec<Vec<u8>>) {
+    let chunk = s.chunk;
+    for (dlci, dlc) in s.dlcs.iter_mut() {
+        if !dlc.established {
+            continue;
+        }
+        while !dlc.pending_tx.is_empty() {
+            let n = dlc.pending_tx.len().min(chunk);
+            let part: Vec<u8> = dlc.pending_tx.drain(..n).collect();
+            out.push(ts0710::uih(*dlci, false, &part, None));
+        }
+    }
+}
+
+/// Inbound RFCOMM multiplexer (phone initiates; we are the acceptor).
 #[derive(Debug)]
 pub struct ServerSession {
     rx: Vec<u8>,
-    dlci: Option<u8>,
-    established: bool,
+    dlcs: BTreeMap<u8, Dlc>,
     closed: bool,
-    pending_tx: Vec<u8>,
-    tx_credits: u32,
-    flow_on: bool,
-    mtu: u16,
     variant: PnVariant,
     chunk: usize,
+    bad_frames: u64,
 }
 
 impl Default for ServerSession {
@@ -152,32 +194,35 @@ impl ServerSession {
     pub fn new() -> Self {
         ServerSession {
             rx: Vec::new(),
-            dlci: None,
-            established: false,
+            dlcs: BTreeMap::new(),
             closed: false,
-            pending_tx: Vec::new(),
-            tx_credits: 0,
-            flow_on: false,
-            mtu: 666,
             variant: PN_VARIANTS[0],
-            chunk: 120,
+            chunk: CHUNK,
+            bad_frames: 0,
         }
     }
 
     pub fn set_variant(&mut self, v: PnVariant) {
         self.variant = v;
     }
-    pub fn is_established(&self) -> bool {
-        self.established
-    }
     pub fn is_closed(&self) -> bool {
         self.closed
     }
-    pub fn active_dlci(&self) -> Option<u8> {
-        self.dlci
+    /// Frames dropped because of a bad FCS or invalid structure.
+    pub fn bad_frames(&self) -> u64 {
+        self.bad_frames
     }
-    pub fn tx_credits(&self) -> u32 {
-        self.tx_credits
+    pub fn is_established(&self, dlci: u8) -> bool {
+        self.dlcs.get(&dlci).is_some_and(|d| d.established)
+    }
+    pub fn active_dlcis(&self) -> Vec<u8> {
+        self.dlcs.iter().filter(|(_, d)| d.established).map(|(k, _)| *k).collect()
+    }
+    pub fn tx_credits(&self, dlci: u8) -> Option<u32> {
+        self.dlcs.get(&dlci).map(|d| d.tx_credits)
+    }
+    pub fn rx_credits_left(&self, dlci: u8) -> Option<u8> {
+        self.dlcs.get(&dlci).map(|d| d.rx_credits_left)
     }
 
     /// Feed received L2CAP bytes. Returns frames to send and application events.
@@ -189,12 +234,21 @@ impl ServerSession {
         }
         self.rx.extend_from_slice(bytes);
         let frames = ts0710::parse_all(&mut self.rx);
+        if self.rx.len() > RX_LIMIT {
+            // Unterminated garbage: drop it rather than growing without bound.
+            self.rx.clear();
+            self.bad_frames += 1;
+        }
         for f in frames {
+            if !f.accepted() {
+                self.bad_frames += 1;
+                continue;
+            }
             self.handle_frame(&f, &mut out, &mut events);
+            flush_server(self, &mut out);
             if self.closed {
                 break;
             }
-            flush_server(self, &mut out);
         }
         (out, events)
     }
@@ -205,36 +259,64 @@ impl ServerSession {
             Kind::Sabm => {
                 out.push(ts0710::ua_reply(f.address));
                 if d != 0 {
-                    if self.dlci.is_none() {
-                        self.dlci = Some(d);
-                    }
-                    if self.dlci == Some(d) && !self.established {
-                        self.established = true;
-                        events.push(Event::Established);
+                    let fresh = match self.dlcs.get_mut(&d) {
+                        Some(dlc) => {
+                            let fresh = !dlc.established;
+                            dlc.established = true;
+                            fresh
+                        }
+                        None => {
+                            let mut dlc = Dlc::new();
+                            dlc.established = true;
+                            self.dlcs.insert(d, dlc);
+                            true
+                        }
+                    };
+                    if fresh {
+                        events.push(Event::Established { dlci: d });
                         // MSC command with encoded DLC address byte + 0x8d (DV/RTR).
-                        out.push(ts0710::mcc(false, true, 0x38, &[f.address, 0x8d]));
+                        out.push(mcc_frame(false, true, 0x38, &[f.address, 0x8d]));
                     }
                 }
             }
             Kind::Dm => {
-                if Some(d) == self.dlci && d != 0 {
+                if d == 0 {
                     self.closed = true;
-                    events.push(Event::Closed);
+                    events.push(Event::Closed { dlci: 0 });
+                } else if self.dlcs.remove(&d).is_some() {
+                    events.push(Event::Closed { dlci: d });
                 }
             }
             Kind::Ua => {}
             Kind::Disc => {
                 out.push(ts0710::ua_reply(f.address));
-                self.closed = true;
-                events.push(Event::Closed);
+                if d == 0 {
+                    self.closed = true;
+                    events.push(Event::Closed { dlci: 0 });
+                } else if self.dlcs.remove(&d).is_some() {
+                    events.push(Event::Closed { dlci: d });
+                }
             }
             Kind::Uih => {
                 if d == 0 {
                     if let Some(mcc) = parse_mcc(&f.payload) {
                         self.handle_mcc(&mcc, out);
                     }
-                } else if Some(d) == self.dlci && !f.payload.is_empty() {
-                    events.push(Event::Data(f.payload.clone()));
+                } else if let Some(dlc) = self.dlcs.get_mut(&d) {
+                    // A credit byte grants us transmit credits (not gated here).
+                    if let Some(c) = f.credit {
+                        dlc.tx_credits = dlc.tx_credits.saturating_add(c as u32);
+                    }
+                    if !f.payload.is_empty() && dlc.established {
+                        if dlc.rx_credits_left > 0 {
+                            dlc.rx_credits_left -= 1;
+                        }
+                        events.push(Event::Data { dlci: d, data: f.payload.clone() });
+                        if dlc.flow_on && dlc.rx_credits_left < RX_REPLENISH_BELOW {
+                            out.push(ts0710::uih(d, false, &[], Some(GRANTED_CREDITS)));
+                            dlc.rx_credits_left = dlc.rx_credits_left.saturating_add(GRANTED_CREDITS);
+                        }
+                    }
                 }
             }
             Kind::Other(_) => {}
@@ -246,54 +328,69 @@ impl ServerSession {
             0x20 => {
                 // PN
                 if let Some(pn) = parse_pn(&m.data) {
-                    if pn.dlci != 0 {
-                        self.dlci = Some(pn.dlci);
-                    }
-                    if pn.mtu > 32 && pn.mtu < 1013 {
-                        self.mtu = pn.mtu;
-                    }
-                    self.tx_credits = pn.credits as u32;
-                    self.flow_on = pn.flow != 0;
-                    if m.is_cmd {
-                        let v = self.variant;
-                        let dfield = if v.d { pn.dlci } else { 0 };
-                        let rmtu = if v.mtu != 0 {
-                            v.mtu
-                        } else if pn.mtu != 0 {
-                            pn.mtu
-                        } else {
-                            666
-                        };
-                        let payload = pn_payload(dfield, pn.flow, pn.ack, rmtu, 15);
-                        out.push(ts0710::mcc(v.a, false, 0x20, &payload));
+                    let d = pn.dlci;
+                    if d != 0 {
+                        let dlc = self.dlcs.entry(d).or_insert_with(Dlc::new);
+                        if pn.mtu > 32 && pn.mtu < 1013 {
+                            dlc.mtu = pn.mtu;
+                        }
+                        dlc.tx_credits = pn.credits as u32;
+                        dlc.flow_on = pn.flow != 0;
+                        if m.is_cmd {
+                            let v = self.variant;
+                            let dfield = if v.d { pn.dlci } else { 0 };
+                            let rmtu = if v.mtu != 0 {
+                                v.mtu
+                            } else if pn.mtu != 0 {
+                                pn.mtu
+                            } else {
+                                666
+                            };
+                            let payload = pn_payload(dfield, pn.flow, pn.ack, rmtu, GRANTED_CREDITS);
+                            out.push(mcc_frame(v.a, false, 0x20, &payload));
+                            dlc.rx_credits_left = GRANTED_CREDITS;
+                        }
                     }
                 }
             }
             0x38 => {
                 // MSC: echo commands as responses.
                 if m.is_cmd {
-                    out.push(ts0710::mcc(self.variant.a, false, 0x38, &m.data));
+                    out.push(mcc_frame(self.variant.a, false, 0x38, &m.data));
                 }
             }
             0x24 | 0x04 | 0x08 | 0xa0 | 0x60 => {
                 // RPN / NSC / Test / FCon / FConOff
                 if m.is_cmd {
-                    out.push(ts0710::mcc(self.variant.a, false, m.mtype, &m.data));
+                    out.push(mcc_frame(self.variant.a, false, m.mtype, &m.data));
                 }
             }
             _ => {}
         }
     }
 
-    /// Queue application data for the phone; returns frames to send (empty if
-    /// the DLCI is not established yet — data stays buffered).
-    pub fn send(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
-        self.pending_tx.extend_from_slice(data);
+    /// Close one DLC from our side: drop its state and return the DISC frame
+    /// to send (responder command: C/R=0, P=1).
+    pub fn close_dlc(&mut self, dlci: u8) -> Vec<Vec<u8>> {
+        self.dlcs.remove(&dlci);
+        vec![ts0710::disc(dlci, false)]
+    }
+
+    /// Queue application data for `dlci`; returns frames to send (empty while
+    /// that DLCI is not established yet — data stays buffered per DLCI).
+    pub fn send(&mut self, dlci: u8, data: &[u8]) -> Vec<Vec<u8>> {
+        if let Some(dlc) = self.dlcs.get_mut(&dlci) {
+            dlc.pending_tx.extend_from_slice(data);
+        }
         let mut out = Vec::new();
         flush_server(self, &mut out);
         out
     }
 }
+
+// ---------------------------------------------------------------------------
+// Client (initiator) session
+// ---------------------------------------------------------------------------
 
 fn flush_client(c: &mut ClientSession, out: &mut Vec<Vec<u8>>) {
     if !c.established {
@@ -319,6 +416,7 @@ pub struct ClientSession {
     pending_tx: Vec<u8>,
     tx_credits: u32,
     chunk: usize,
+    bad_frames: u64,
 }
 
 impl ClientSession {
@@ -333,7 +431,8 @@ impl ClientSession {
             closed: false,
             pending_tx: Vec::new(),
             tx_credits: 0,
-            chunk: 120,
+            chunk: CHUNK,
+            bad_frames: 0,
         }
     }
 
@@ -349,6 +448,9 @@ impl ClientSession {
     pub fn tx_credits(&self) -> u32 {
         self.tx_credits
     }
+    pub fn bad_frames(&self) -> u64 {
+        self.bad_frames
+    }
 
     /// First frame: SABM on the multiplexer DLCI (C/R=1).
     pub fn startup(&self) -> Vec<Vec<u8>> {
@@ -363,12 +465,20 @@ impl ClientSession {
         }
         self.rx.extend_from_slice(bytes);
         let frames = ts0710::parse_all(&mut self.rx);
+        if self.rx.len() > RX_LIMIT {
+            self.rx.clear();
+            self.bad_frames += 1;
+        }
         for f in frames {
+            if !f.accepted() {
+                self.bad_frames += 1;
+                continue;
+            }
             self.handle_frame(&f, &mut out, &mut events);
+            flush_client(self, &mut out);
             if self.closed {
                 break;
             }
-            flush_client(self, &mut out);
         }
         (out, events)
     }
@@ -380,31 +490,31 @@ impl ClientSession {
                 if d == 0 && !self.mux_ok {
                     self.mux_ok = true;
                     // PN command (we grant 15 credits), then DLC SABM.
-                    let pn = pn_payload(self.dlci, 0xf0, 0, 666, 15);
-                    out.push(ts0710::mcc(true, true, 0x20, &pn));
+                    let pn = pn_payload(self.dlci, 0xf0, 0, 666, GRANTED_CREDITS);
+                    out.push(mcc_frame(true, true, 0x20, &pn));
                     out.push(ts0710::sabm(self.dlci, true));
                 } else if d == self.dlci && !self.dlc_ok {
                     self.dlc_ok = true;
                     self.established = true;
                     // MSC command: encoded DLC address byte + 0x8d.
                     let addr = ts0710::address(true, self.dlci);
-                    out.push(ts0710::mcc(true, true, 0x38, &[addr, 0x8d]));
-                    events.push(Event::Established);
+                    out.push(mcc_frame(true, true, 0x38, &[addr, 0x8d]));
+                    events.push(Event::Established { dlci: self.dlci });
                 }
             }
             Kind::Sabm => {
                 out.push(ts0710::ua_reply(f.address));
             }
             Kind::Dm => {
-                if d == self.dlci {
+                if d == self.dlci || d == 0 {
                     self.closed = true;
-                    events.push(Event::Closed);
+                    events.push(Event::Closed { dlci: d });
                 }
             }
             Kind::Disc => {
                 out.push(ts0710::ua_reply(f.address));
                 self.closed = true;
-                events.push(Event::Closed);
+                events.push(Event::Closed { dlci: d });
             }
             Kind::Uih => {
                 if d == 0 {
@@ -412,12 +522,14 @@ impl ClientSession {
                         self.handle_mcc(&mcc, out);
                     }
                 } else if d == self.dlci {
+                    // Credits apply whether or not this frame also carries data.
+                    if let Some(c) = f.credit {
+                        self.tx_credits = self.tx_credits.saturating_add(c as u32);
+                    }
                     if !f.payload.is_empty() {
-                        events.push(Event::Data(f.payload.clone()));
+                        events.push(Event::Data { dlci: d, data: f.payload.clone() });
                         // Credit replenishment: UIH P/F=1, len 0, credit 1.
                         out.push(ts0710::uih(self.dlci, true, &[], Some(1)));
-                    } else if let Some(c) = f.credit {
-                        self.tx_credits += c as u32;
                     }
                 }
             }
@@ -430,21 +542,21 @@ impl ClientSession {
             0x20 => {
                 if let Some(pn) = parse_pn(&m.data) {
                     if m.is_cmd {
-                        let payload = pn_payload(pn.dlci, pn.flow, pn.ack, pn.mtu, 15);
-                        out.push(ts0710::mcc(true, false, 0x20, &payload));
+                        let payload = pn_payload(pn.dlci, pn.flow, pn.ack, pn.mtu, GRANTED_CREDITS);
+                        out.push(mcc_frame(true, false, 0x20, &payload));
                     } else {
-                        self.tx_credits += pn.credits as u32;
+                        self.tx_credits = self.tx_credits.saturating_add(pn.credits as u32);
                     }
                 }
             }
             0x38 => {
                 if m.is_cmd {
-                    out.push(ts0710::mcc(true, false, 0x38, &m.data));
+                    out.push(mcc_frame(true, false, 0x38, &m.data));
                 }
             }
             0x24 | 0x04 | 0x08 | 0xa0 | 0x60 => {
                 if m.is_cmd {
-                    out.push(ts0710::mcc(true, false, m.mtype, &m.data));
+                    out.push(mcc_frame(true, false, m.mtype, &m.data));
                 }
             }
             _ => {}
@@ -464,10 +576,34 @@ impl ClientSession {
 mod tests {
     use super::*;
 
+    fn phone_pn(dlci: u8, flow: u8, credits: u8) -> Vec<u8> {
+        mcc_frame(false, true, 0x20, &pn_payload(dlci, flow, 0, 666, credits))
+    }
+
+    fn established_client(channel: u8) -> ClientSession {
+        let mut client = ClientSession::new(channel);
+        let ua_mux = ts0710::ua_reply(0x03);
+        let (_, _) = client.feed(&ua_mux);
+        let ua_dlc = ts0710::ua_reply(ts0710::address(true, client.dlci()));
+        let (_, ev) = client.feed(&ua_dlc);
+        assert_eq!(ev, vec![Event::Established { dlci: client.dlci() }]);
+        client
+    }
+
+    fn established_server(channel: u8) -> (ServerSession, u8) {
+        let mut server = ServerSession::new();
+        let dlci = (channel << 1) | 1; // DLC opened by the initiator (phone)
+        let _ = server.feed(&phone_pn(dlci, 0xf0, 0));
+        let (_, ev) = server.feed(&ts0710::sabm(dlci, true));
+        assert_eq!(ev, vec![Event::Established { dlci }]);
+        (server, dlci)
+    }
+
     #[test]
     fn mcc_roundtrip() {
-        let m = ts0710::mcc(true, true, 0x38, &[0x0b, 0x8d]);
+        let m = mcc_frame(true, true, 0x38, &[0x0b, 0x8d]);
         let f = ts0710::parse_one(&m).unwrap();
+        assert!(f.accepted());
         let mcc = parse_mcc(&f.payload).unwrap();
         assert_eq!(mcc.mtype, 0x38);
         assert!(mcc.is_cmd);
@@ -495,7 +631,7 @@ mod tests {
         let mut server = ServerSession::new(); // stands in for the phone's RFCOMM peer
         let mut client = ClientSession::new(2); // channel 2 -> dlci 4
 
-        let mut s2c: Vec<Vec<u8>> = Vec::new(); // server -> client
+        let mut s2c: Vec<Vec<u8>> = Vec::new();
         let mut c2s: Vec<Vec<u8>> = client.startup();
 
         let mut established = false;
@@ -512,7 +648,7 @@ mod tests {
                 next.extend(o);
             }
             c2s.extend(next);
-            if client.is_established() && server.is_established() {
+            if client.is_established() && server.is_established(4) {
                 established = true;
                 break;
             }
@@ -520,26 +656,27 @@ mod tests {
                 break;
             }
         }
-        assert!(established, "handshake did not complete: client_est={} server_est={} c2s={} s2c={}", client.is_established(), server.is_established(), c2s.len(), s2c.len());
-        assert_eq!(server.active_dlci(), Some(4));
+        assert!(established, "handshake did not complete: client_est={} server_dlcis={:?}", client.is_established(), server.active_dlcis());
+        assert_eq!(server.active_dlcis(), vec![4]);
         assert_eq!(client.dlci(), 4);
 
-        // client -> server data, credit-gated
+        // client -> server data, credit-gated (PN response from the server granted 15)
         assert!(client.tx_credits() > 0);
         let out = client.send(b"hello hicar");
         assert_eq!(out.len(), 1);
         let (o, ev) = server.feed(&out[0]);
         assert!(o.is_empty());
-        assert_eq!(ev, vec![Event::Data(b"hello hicar".to_vec())]);
+        assert_eq!(ev, vec![Event::Data { dlci: 4, data: b"hello hicar".to_vec() }]);
 
         // server -> client data (not credit gated)
-        let out = server.send(b"world");
+        let out = server.send(4, b"world");
         assert_eq!(out.len(), 1);
         let (o, ev) = client.feed(&out[0]);
-        assert_eq!(ev, vec![Event::Data(b"world".to_vec())]);
+        assert_eq!(ev, vec![Event::Data { dlci: 4, data: b"world".to_vec() }]);
         // client replies with a credit replenish frame (UIH credit=1)
         assert_eq!(o.len(), 1);
         let f = ts0710::parse_one(&o[0]).unwrap();
+        assert!(f.accepted());
         assert_eq!(f.kind, Kind::Uih);
         assert_eq!(f.dlci(), 4);
         assert_eq!(f.credit, Some(1));
@@ -549,26 +686,23 @@ mod tests {
     #[test]
     fn client_tx_waits_for_credit() {
         let mut client = ClientSession::new(1); // dlci 2
-        // Force established state by walking the handshake frames manually.
-        // UA for mux -> PN + SABM(dlci)
         let ua_mux = ts0710::ua_reply(0x03);
         let (o, _) = client.feed(&ua_mux);
         assert_eq!(o.len(), 2);
-        let ua_dlc = ts0710::ua_reply(0x0b);
-        let (o, _) = client.feed(&ua_dlc);
+        let ua_dlc = ts0710::ua_reply(ts0710::address(true, 2));
+        let (o, ev) = client.feed(&ua_dlc);
         assert_eq!(o.len(), 1); // MSC cmd
+        assert_eq!(ev, vec![Event::Established { dlci: 2 }]);
         assert!(client.is_established());
         assert_eq!(client.tx_credits(), 0);
-        // No credits: send() yields nothing.
         assert!(client.send(b"abc").is_empty());
-        // PN response from the peer granting 2 credits: pending "abc" flushes
-        // immediately using one credit.
-        let pn_rsp = ts0710::mcc(true, false, 0x20, &pn_payload(2, 0xf0, 0, 666, 2));
+        let pn_rsp = mcc_frame(true, false, 0x20, &pn_payload(2, 0xf0, 0, 666, 2));
         let (o, _) = client.feed(&pn_rsp);
         assert_eq!(o.len(), 1);
-        assert_eq!(ts0710::parse_one(&o[0]).unwrap().payload, b"abc");
+        let f = ts0710::parse_one(&o[0]).unwrap();
+        assert!(f.accepted());
+        assert_eq!(f.payload, b"abc");
         assert_eq!(client.tx_credits(), 1);
-        // The last credit sends one more chunk; then sending blocks again.
         let out = client.send(b"def");
         assert_eq!(out.len(), 1);
         assert_eq!(client.tx_credits(), 0);
@@ -576,39 +710,71 @@ mod tests {
     }
 
     #[test]
+    fn client_credit_on_data_frame_is_applied() {
+        // P0-1: a UIH frame with both payload and a credit byte must update
+        // the transmit credit balance and still deliver the payload.
+        let mut client = established_client(1); // dlci 2
+        assert_eq!(client.tx_credits(), 0);
+        let frame = ts0710::uih(2, true, b"DATA", Some(3));
+        let f = ts0710::parse_one(&frame).unwrap();
+        assert_eq!(f.credit, Some(3));
+        assert_eq!(f.payload, b"DATA");
+        let (o, ev) = client.feed(&frame);
+        assert_eq!(ev, vec![Event::Data { dlci: 2, data: b"DATA".to_vec() }]);
+        assert_eq!(client.tx_credits(), 3);
+        // The 1-credit replenish for the received data frame is still emitted.
+        assert_eq!(o.len(), 1);
+        let r = ts0710::parse_one(&o[0]).unwrap();
+        assert_eq!(r.credit, Some(1));
+        assert!(r.payload.is_empty());
+        // Credits are now usable.
+        let out = client.send(&[7u8; 300]); // 120 + 120 + 60 = 3 frames
+        assert_eq!(out.len(), 3);
+        for f in &out {
+            assert!(ts0710::parse_one(f).unwrap().accepted());
+        }
+        assert_eq!(client.tx_credits(), 0);
+        assert!(client.send(b"more").is_empty());
+    }
+
+    #[test]
     fn server_answers_pn_and_msc() {
         let mut server = ServerSession::new();
         // Phone sends PN command for dlci 4 with k=0, mtu 666.
-        let pn_cmd = ts0710::mcc(false, true, 0x20, &pn_payload(4, 0xf0, 0, 666, 0));
+        let pn_cmd = phone_pn(4, 0xf0, 0);
         let (o, _) = server.feed(&pn_cmd);
         assert_eq!(o.len(), 1);
         let f = ts0710::parse_one(&o[0]).unwrap();
+        assert!(f.accepted());
         let m = parse_mcc(&f.payload).unwrap();
         assert_eq!(m.mtype, 0x20);
         assert!(!m.is_cmd); // response
         let pn = parse_pn(&m.data).unwrap();
         assert_eq!(pn.dlci, 4);
         assert_eq!(pn.credits, 15);
-        assert_eq!(server.active_dlci(), Some(4));
+        assert!(!server.is_established(4));
 
         // Phone sends SABM on dlci 4 -> UA + MSC command, Established.
         let sabm = ts0710::sabm(4, true);
         let (o, ev) = server.feed(&sabm);
-        assert_eq!(ev, vec![Event::Established]);
+        assert_eq!(ev, vec![Event::Established { dlci: 4 }]);
         assert_eq!(o.len(), 2);
         let ua = ts0710::parse_one(&o[0]).unwrap();
         assert_eq!(ua.kind, Kind::Ua);
+        assert!(ua.accepted());
         let msc = ts0710::parse_one(&o[1]).unwrap();
+        assert!(msc.accepted());
         let mm = parse_mcc(&msc.payload).unwrap();
         assert_eq!(mm.mtype, 0x38);
         assert!(mm.is_cmd);
         assert_eq!(mm.data, vec![0x13, 0x8d]); // addr(4, cr=1)=0x13 + 0x8d
 
         // Phone sends MSC command -> server echoes as response.
-        let msc_cmd = ts0710::mcc(false, true, 0x38, &[0x13, 0x8d]);
+        let msc_cmd = mcc_frame(false, true, 0x38, &[0x13, 0x8d]);
         let (o, _) = server.feed(&msc_cmd);
         assert_eq!(o.len(), 1);
         let f = ts0710::parse_one(&o[0]).unwrap();
+        assert!(f.accepted());
         let m = parse_mcc(&f.payload).unwrap();
         assert_eq!(m.mtype, 0x38);
         assert!(!m.is_cmd);
@@ -618,16 +784,18 @@ mod tests {
     #[test]
     fn server_chunks_outbound_and_buffers_until_established() {
         let mut server = ServerSession::new();
-        // Before establishment, send buffers data and emits nothing.
-        assert!(server.send(b"early").is_empty());
-        // PN cmd sets dlci; SABM establishes and flushes pending data.
-        let pn_cmd = ts0710::mcc(false, true, 0x20, &pn_payload(4, 0xf0, 0, 666, 0));
+        // Before any PN/SABM, send to an unknown dlci emits nothing.
+        assert!(server.send(4, b"early").is_empty());
+        // PN cmd creates the DLC (not established yet): send buffers.
+        let pn_cmd = phone_pn(4, 0xf0, 0);
         let _ = server.feed(&pn_cmd);
+        assert!(server.send(4, b"early").is_empty());
         let (o, ev) = server.feed(&ts0710::sabm(4, true));
-        assert_eq!(ev, vec![Event::Established]);
+        assert_eq!(ev, vec![Event::Established { dlci: 4 }]);
         // o = UA + MSC cmd + flushed UIH("early")
         assert_eq!(o.len(), 3);
         let uih = ts0710::parse_one(&o[2]).unwrap();
+        assert!(uih.accepted());
         assert_eq!(uih.kind, Kind::Uih);
         assert_eq!(uih.dlci(), 4);
         assert!(!uih.cr());
@@ -635,13 +803,208 @@ mod tests {
 
         // Large payload chunks into 120-byte UIH frames.
         let big = vec![0x42u8; 250];
-        let out = server.send(&big);
+        let out = server.send(4, &big);
         assert_eq!(out.len(), 3);
         let sizes: Vec<usize> = out
             .iter()
-            .map(|b| ts0710::parse_one(b).unwrap().payload.len())
+            .map(|b| {
+                let f = ts0710::parse_one(b).unwrap();
+                assert!(f.accepted());
+                f.payload.len()
+            })
             .collect();
         assert_eq!(sizes, vec![120, 120, 10]);
+    }
+
+    #[test]
+    fn server_dlci_zero_sabm_and_disc_manage_the_multiplexer() {
+        let mut server = ServerSession::new();
+        let (o, ev) = server.feed(&ts0710::sabm(0, true));
+        assert_eq!(o, vec![ts0710::ua_reply(0x03)]);
+        assert!(ev.is_empty());
+        assert!(!server.is_closed());
+        let (o, ev) = server.feed(&ts0710::disc(0, true));
+        assert_eq!(o, vec![ts0710::ua_reply(0x03)]);
+        assert_eq!(ev, vec![Event::Closed { dlci: 0 }]);
+        assert!(server.is_closed());
+    }
+
+    #[test]
+    fn server_multiple_dlcis_on_one_connection_are_isolated() {
+        let mut server = ServerSession::new();
+        // Phone opens two DLCs over one multiplexer (e.g. HiCar control + business).
+        let dlci_a = (2u8 << 1) | 1; // channel 2 -> dlci 5
+        let dlci_b = (3u8 << 1) | 1; // channel 3 -> dlci 7
+        let pn_a = phone_pn(dlci_a, 0xf0, 0);
+        let pn_b = phone_pn(dlci_b, 0xf0, 0);
+        let mut out = Vec::new();
+        let (o, ev) = server.feed(&pn_a);
+        out.extend(o);
+        assert!(ev.is_empty());
+        let (o, ev) = server.feed(&pn_b);
+        out.extend(o);
+        assert!(ev.is_empty());
+        assert_eq!(out.len(), 2, "two PN responses");
+        for r in &out {
+            let f = ts0710::parse_one(r).unwrap();
+            assert!(f.accepted());
+            assert_eq!(f.dlci(), 0);
+        }
+        // Establish A then B (and a repeated SABM for A is idempotent).
+        let (o, ev) = server.feed(&ts0710::sabm(dlci_a, true));
+        assert_eq!(ev, vec![Event::Established { dlci: dlci_a }]);
+        assert_eq!(o.len(), 2); // UA + MSC cmd
+        let (o, ev) = server.feed(&ts0710::sabm(dlci_b, true));
+        assert_eq!(ev, vec![Event::Established { dlci: dlci_b }]);
+        assert_eq!(o.len(), 2);
+        let (o, ev) = server.feed(&ts0710::sabm(dlci_a, true));
+        assert_eq!(o.len(), 1, "repeated SABM only gets UA");
+        assert!(ev.is_empty());
+        assert_eq!(server.active_dlcis(), vec![dlci_a, dlci_b]);
+
+        // Data for each DLCI is isolated.
+        let (o, ev) = server.feed(&ts0710::uih(dlci_a, true, b"aaa", None));
+        assert!(o.is_empty());
+        assert_eq!(ev, vec![Event::Data { dlci: dlci_a, data: b"aaa".to_vec() }]);
+        let (_, ev) = server.feed(&ts0710::uih(dlci_b, true, b"bbb", None));
+        assert_eq!(ev, vec![Event::Data { dlci: dlci_b, data: b"bbb".to_vec() }]);
+        // Data for an unknown DLCI is ignored (not delivered to another DLC).
+        let (o, ev) = server.feed(&ts0710::uih(9, true, b"zzz", None));
+        assert!(o.is_empty() && ev.is_empty());
+
+        // Outbound data goes to the right DLCI with the responder C/R bit (0).
+        let out_a = server.send(dlci_a, b"to-a");
+        let out_b = server.send(dlci_b, b"to-b");
+        assert_eq!(out_a.len(), 1);
+        assert_eq!(out_b.len(), 1);
+        let fa = ts0710::parse_one(&out_a[0]).unwrap();
+        let fb = ts0710::parse_one(&out_b[0]).unwrap();
+        assert!(fa.accepted() && fb.accepted());
+        assert_eq!((fa.dlci(), fa.cr(), fa.payload.as_slice()), (dlci_a, false, &b"to-a"[..]));
+        assert_eq!((fb.dlci(), fb.cr(), fb.payload.as_slice()), (dlci_b, false, &b"to-b"[..]));
+
+        // Closing one DLC does not close the other.
+        let (o, ev) = server.feed(&ts0710::disc(dlci_a, true));
+        assert_eq!(o, vec![ts0710::ua_reply(ts0710::address(true, dlci_a))]);
+        assert_eq!(ev, vec![Event::Closed { dlci: dlci_a }]);
+        assert!(!server.is_established(dlci_a));
+        assert!(server.is_established(dlci_b));
+        assert!(!server.is_closed());
+        let (_, ev) = server.feed(&ts0710::uih(dlci_b, true, b"still", None));
+        assert_eq!(ev, vec![Event::Data { dlci: dlci_b, data: b"still".to_vec() }]);
+        // DM removes the remaining DLC too.
+        let (_, ev) = server.feed(&ts0710::dm_reply(ts0710::address(true, dlci_b)));
+        assert_eq!(ev, vec![Event::Closed { dlci: dlci_b }]);
+        assert!(server.active_dlcis().is_empty());
+        // Data after close is ignored.
+        let (_, ev) = server.feed(&ts0710::uih(dlci_b, true, b"late", None));
+        assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn server_replenishes_rx_credits() {
+        let (mut server, dlci) = established_server(2);
+        // PN response granted 15 credits to the phone.
+        assert_eq!(server.rx_credits_left(dlci), Some(15));
+        let mut credit_frames = 0;
+        for i in 1..=11u8 {
+            let (o, ev) = server.feed(&ts0710::uih(dlci, true, b"x", None));
+            assert_eq!(ev.len(), 1, "frame {i}");
+            for f in &o {
+                let f = ts0710::parse_one(f).unwrap();
+                assert!(f.accepted());
+                if f.kind == Kind::Uih && f.credit.is_some() {
+                    credit_frames += 1;
+                    assert_eq!(f.dlci(), dlci);
+                    assert_eq!(f.credit, Some(GRANTED_CREDITS));
+                    assert!(!f.cr(), "responder UIH has C/R=0");
+                    assert!(f.payload.is_empty());
+                }
+            }
+            if i <= 10 {
+                assert_eq!(credit_frames, 0, "no replenish before credits drop below 5 (i={i})");
+            }
+        }
+        assert_eq!(credit_frames, 1, "one replenish after the 11th frame");
+        assert_eq!(server.rx_credits_left(dlci), Some(15 - 11 + 15));
+    }
+
+    #[test]
+    fn server_does_not_replenish_without_credit_flow_control() {
+        let mut server = ServerSession::new();
+        let dlci = 5u8;
+        let pn_cmd = phone_pn(dlci, 0x00, 0); // flow_ctrl = 0
+        let _ = server.feed(&pn_cmd);
+        let _ = server.feed(&ts0710::sabm(dlci, true));
+        for _ in 0..20 {
+            let (o, _) = server.feed(&ts0710::uih(dlci, true, b"y", None));
+            assert!(o.is_empty(), "no credit frames when flow control is off");
+        }
+    }
+
+    #[test]
+    fn bad_fcs_frames_are_dropped_without_events_or_replies() {
+        let (mut server, dlci) = established_server(2);
+        let before = server.bad_frames();
+        // Corrupt data frame (flip FCS).
+        let mut bad_data = ts0710::uih(dlci, true, b"payload", None);
+        *bad_data.last_mut().unwrap() ^= 0xff;
+        let (o, ev) = server.feed(&bad_data);
+        assert!(o.is_empty() && ev.is_empty());
+        // Corrupt SABM (wrong FCS): no UA.
+        let mut bad_sabm = ts0710::sabm(9, true);
+        *bad_sabm.last_mut().unwrap() ^= 1;
+        let (o, ev) = server.feed(&bad_sabm);
+        assert!(o.is_empty() && ev.is_empty());
+        // Corrupt PN command: no PN response.
+        let mut bad_pn = phone_pn(11, 0xf0, 0);
+        *bad_pn.last_mut().unwrap() ^= 1;
+        let (o, ev) = server.feed(&bad_pn);
+        assert!(o.is_empty() && ev.is_empty());
+        assert_eq!(server.bad_frames(), before + 3);
+        // A valid frame right after is still processed normally.
+        let (_, ev) = server.feed(&ts0710::uih(dlci, true, b"ok", None));
+        assert_eq!(ev, vec![Event::Data { dlci, data: b"ok".to_vec() }]);
+
+        // Client side.
+        let mut client = established_client(1);
+        let mut bad = ts0710::uih(2, true, b"zz", None);
+        *bad.last_mut().unwrap() ^= 1;
+        let (o, ev) = client.feed(&bad);
+        assert!(o.is_empty() && ev.is_empty());
+        assert_eq!(client.bad_frames(), 1);
+    }
+
+    #[test]
+    fn client_bad_fcs_ua_does_not_complete_handshake() {
+        let mut client = ClientSession::new(1);
+        let mut ua = ts0710::ua_reply(0x03);
+        *ua.last_mut().unwrap() ^= 1;
+        let (o, ev) = client.feed(&ua);
+        assert!(o.is_empty() && ev.is_empty());
+        assert!(!client.is_established());
+        assert_eq!(client.bad_frames(), 1);
+    }
+
+    #[test]
+    fn two_octet_length_frames_are_accepted_by_sessions() {
+        // Phone (server side) sends a 300-byte UIH frame: header 0x58 0x02.
+        let (mut server, dlci) = established_server(2);
+        let payload = vec![0x5au8; 300];
+        let frame = ts0710::uih(dlci, true, &payload, None);
+        assert_eq!(&frame[2..4], &[0x58, 0x02]);
+        let (_, ev) = server.feed(&frame);
+        assert_eq!(ev, vec![Event::Data { dlci, data: payload.clone() }]);
+
+        // Phone (responder) sends a 200-byte UIH frame to the client.
+        let mut client = established_client(1); // dlci 2
+        let payload = vec![0xa5u8; 200];
+        let frame = ts0710::uih(2, false, &payload, None);
+        assert_eq!(&frame[2..4], &[0x90, 0x01]);
+        let (o, ev) = client.feed(&frame);
+        assert_eq!(ev, vec![Event::Data { dlci: 2, data: payload }]);
+        assert_eq!(o.len(), 1);
+        assert_eq!(ts0710::parse_one(&o[0]).unwrap().credit, Some(1));
     }
 
     #[test]
@@ -652,7 +1015,18 @@ mod tests {
         assert_eq!(ts0710::parse_one(&o[0]).unwrap().kind, Kind::Ua);
         let (o, ev) = client.feed(&ts0710::disc(2, true));
         assert_eq!(o.len(), 1);
-        assert_eq!(ev, vec![Event::Closed]);
+        assert_eq!(ev, vec![Event::Closed { dlci: 2 }]);
         assert!(client.is_closed());
+    }
+
+    #[test]
+    fn server_truncated_then_complete_frames_are_buffered() {
+        let mut server = ServerSession::new();
+        let sabm = ts0710::sabm((1u8 << 1) | 1, true);
+        let (o, ev) = server.feed(&sabm[..2]);
+        assert!(o.is_empty() && ev.is_empty());
+        let (o, ev) = server.feed(&sabm[2..]);
+        assert_eq!(ev, vec![Event::Established { dlci: 3 }]);
+        assert_eq!(o.len(), 2);
     }
 }

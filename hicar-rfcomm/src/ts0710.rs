@@ -9,12 +9,20 @@
 //! - Address: `EA(1) | C/R(1) | DLCI(6)`; single octet (EA=1).
 //! - Control: base value `control & 0xEF`, P/F bit = 0x10.
 //!   SABM=0x2F(P→0x3F), UA=0x63(F→0x73), DM=0x0F(F→0x1F), DISC=0x43(P→0x53), UIH=0xEF(P/F→0xFF).
-//! - Length: EA bit in bit0. One octet `(len<<1)|1` for len<128, otherwise
-//!   `((len&0x7f)<<1)` then `((len>>7)<<1)|1`.
+//! - Length: `(len << 1) | 1` in one octet for len <= 127. Larger frames (UIH only)
+//!   use two octets holding the 15-bit value `len << 1` little-endian:
+//!   octet 0 = `(len & 0x7f) << 1` (EA=0), octet 1 = `len >> 7`. This matches
+//!   Linux `net/bluetooth/rfcomm/core.c` (`__len16(len) = len << 1`), BlueKitchen
+//!   btstack (`(len & 0x7f) << 1`, `len >> 7`) and Wireshark's btrfcomm dissector
+//!   (`(l0 >> 1) | (l1 << 7)`); the second octet is *not* shifted again.
 //! - Credit byte: present only for UIH with P/F=1 (credit-based flow control),
 //!   not counted in Length.
-//! - FCS: reversed CRC-8 (poly 0x07 reflected = 0xE0), init 0xFF, final xor 0xFF,
-//!   computed over Address + Control + Length octets only (not information).
+//! - FCS: reversed CRC-8 (poly 0x07, reflected 0xE0), init 0xFF, final xor 0xFF.
+//!   UIH frames: computed over Address + Control only (2 octets; RFCOMM 1.1 §5.1.1,
+//!   Linux `__fcs`/`__check_fcs` for `type == RFCOMM_UIH`, btstack, the banma
+//!   reference bridge). All other frame types: over Address + Control + the single
+//!   Length octet (3 octets; Linux `__fcs2`). The credit byte and the information
+//!   field are never covered.
 
 pub const PF_BIT: u8 = 0x10;
 
@@ -24,6 +32,9 @@ pub const UA: u8 = 0x63;
 pub const DM: u8 = 0x0F;
 pub const DISC: u8 = 0x43;
 pub const UIH: u8 = 0xEF;
+
+/// Largest information field representable by the 15-bit length field.
+pub const MAX_INFO: usize = 0x7fff;
 
 const fn make_fcs_table() -> [u8; 256] {
     let mut t = [0u8; 256];
@@ -42,7 +53,8 @@ const fn make_fcs_table() -> [u8; 256] {
 }
 static FCS_TABLE: [u8; 256] = make_fcs_table();
 
-/// CRC-8 FCS over the given header octets (address, control, length).
+/// CRC-8 FCS over the given octets (the caller picks the scope: 2 for UIH,
+/// 3 for commands, see the module docs).
 pub fn fcs(bytes: &[u8]) -> u8 {
     let mut f = 0xFFu8;
     for &b in bytes {
@@ -99,8 +111,13 @@ pub struct Frame {
     /// Credit byte (UIH with P/F=1 only).
     pub credit: Option<u8>,
     pub payload: Vec<u8>,
-    /// FCS check result (true when header FCS matches the trailing octet).
+    /// FCS check result for this frame type's scope (2 octets for UIH, 3 for
+    /// other types). False also when a non-UIH frame carries a 2-octet length.
     pub fcs_ok: bool,
+    /// Structural validity: single-octet address (EA=1) and a length field that
+    /// is legal for the frame type (2-octet length only on UIH; commands carry no
+    /// information field).
+    pub valid: bool,
     /// Number of input octets consumed (frames have no flags to strip).
     pub consumed: usize,
 }
@@ -112,6 +129,10 @@ impl Frame {
     pub fn cr(&self) -> bool {
         cr_of(self.address)
     }
+    /// A frame the session state machines may act on.
+    pub fn accepted(&self) -> bool {
+        self.valid && self.fcs_ok
+    }
 }
 
 fn push_header(out: &mut Vec<u8>, addr: u8, control: u8, len: usize) {
@@ -120,23 +141,36 @@ fn push_header(out: &mut Vec<u8>, addr: u8, control: u8, len: usize) {
     if len < 128 {
         out.push(((len as u8) << 1) | 1);
     } else {
-        assert!(len < 16384, "frame too long for 2-octet length field");
+        assert!(len <= MAX_INFO, "frame too long for 2-octet length field");
+        // 15-bit little-endian value (len << 1): EA=0 on octet 0, octet 1 = len >> 7.
         out.push(((len & 0x7f) as u8) << 1);
-        out.push((((len >> 7) as u8) << 1) | 1);
+        out.push((len >> 7) as u8);
     }
 }
 
-/// Encode a frame. FCS is computed over the header octets (address, control, length).
+/// Encode a frame. UIH FCS covers Address + Control; command FCS covers
+/// Address + Control + Length.
 pub fn encode(addr: u8, control: u8, credit: Option<u8>, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 8);
-    push_header(&mut out, addr, control, payload.len());
-    let f = fcs(&out);
-    if let Some(c) = credit {
-        out.push(c);
+    let kind = Kind::from_ctrl(control);
+    if kind == Kind::Uih {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        push_header(&mut out, addr, control, payload.len());
+        let f = fcs(&out[..2]);
+        if let Some(c) = credit {
+            out.push(c);
+        }
+        out.extend_from_slice(payload);
+        out.push(f);
+        out
+    } else {
+        assert!(credit.is_none(), "credit byte is only valid on UIH frames");
+        assert!(payload.is_empty(), "information field is only valid on UIH frames");
+        let mut out = Vec::with_capacity(4);
+        push_header(&mut out, addr, control, 0);
+        let f = fcs(&out[..3]);
+        out.push(f);
+        out
     }
-    out.extend_from_slice(payload);
-    out.push(f);
-    out
 }
 
 /// SABM with P=1 (initiator / open request).
@@ -188,14 +222,14 @@ pub fn parse_one(buf: &[u8]) -> Option<Frame> {
     let addr = buf[0];
     let ctrl = buf[1];
     let l0 = buf[2];
-    let (len, hlen) = if l0 & 1 != 0 {
-        ((l0 >> 1) as usize, 3)
+    let (len, hlen, single) = if l0 & 1 != 0 {
+        ((l0 >> 1) as usize, 3, true)
     } else {
         if buf.len() < 4 {
             return None;
         }
-        let l1 = buf[3] as usize;
-        (((l1 >> 1) << 7) | ((l0 >> 1) as usize), 4)
+        // (l0 >> 1) | (l1 << 7): matches Linux/btstack/Wireshark.
+        (((l0 >> 1) as usize) | ((buf[3] as usize) << 7), 4, false)
     };
     let kind = Kind::from_ctrl(ctrl);
     let has_credit = kind == Kind::Uih && (ctrl & PF_BIT) != 0;
@@ -206,7 +240,14 @@ pub fn parse_one(buf: &[u8]) -> Option<Frame> {
     }
     let credit = if has_credit { Some(buf[hlen]) } else { None };
     let payload = buf[hlen + extra..hlen + extra + len].to_vec();
-    let fcs_ok = fcs(&buf[..hlen]) == buf[total - 1];
+    let length_ok = if kind == Kind::Uih { true } else { single && len == 0 };
+    let fcs_ok = if kind == Kind::Uih {
+        fcs(&buf[..2]) == buf[total - 1]
+    } else if single {
+        fcs(&buf[..3]) == buf[total - 1]
+    } else {
+        false
+    };
     Some(Frame {
         address: addr,
         control: ctrl,
@@ -215,6 +256,7 @@ pub fn parse_one(buf: &[u8]) -> Option<Frame> {
         credit,
         payload,
         fcs_ok,
+        valid: (addr & 1 != 0) && length_ok,
         consumed: total,
     })
 }
@@ -233,6 +275,10 @@ pub fn parse_all(buf: &mut Vec<u8>) -> Vec<Frame> {
 mod tests {
     use super::*;
 
+    /// Independent expectations below were produced with the Linux kernel
+    /// algorithm (`net/bluetooth/rfcomm/core.c`: `__fcs`, `__fcs2`, `__len16`),
+    /// not with this crate's encoder.
+
     #[test]
     fn address_roundtrip() {
         assert_eq!(address(true, 0), 0x03);
@@ -244,21 +290,77 @@ mod tests {
     }
 
     #[test]
-    fn encode_known_shapes() {
-        // UA reply: address echoed, control 0x73, length 0 -> 0x01, FCS.
-        let ua = ua_reply(0x1b);
-        assert_eq!(&ua[..3], &[0x1b, 0x73, 0x01]);
-        assert_eq!(ua.len(), 4);
-        assert_eq!(ua[3], fcs(&ua[..3]));
+    fn linux_kernel_command_vectors() {
+        // SABM dlci 0 cr=1: 03 3f 01 1c (FCS over addr+ctrl+len)
+        assert_eq!(sabm(0, true), vec![0x03, 0x3f, 0x01, 0x1c]);
+        // SABM dlci 4 cr=1 (addr 0x13): 13 3f 01 96
+        assert_eq!(sabm(4, true), vec![0x13, 0x3f, 0x01, 0x96]);
+        // UA echoing 0x1b: 1b 73 01 18 ; UA echoing 0x03: 03 73 01 d7
+        assert_eq!(ua_reply(0x1b), vec![0x1b, 0x73, 0x01, 0x18]);
+        assert_eq!(ua_reply(0x03), vec![0x03, 0x73, 0x01, 0xd7]);
+        assert_eq!(ua_reply(0x13), vec![0x13, 0x73, 0x01, 0x5d]);
+        // DM 0x1b: 1b 1f 01 f9
+        assert_eq!(dm_reply(0x1b), vec![0x1b, 0x1f, 0x01, 0xf9]);
+        // DISC dlci 4 cr=1: 13 53 01 77
+        assert_eq!(disc(4, true), vec![0x13, 0x53, 0x01, 0x77]);
+        for v in [
+            vec![0x03, 0x3f, 0x01, 0x1c],
+            vec![0x1b, 0x73, 0x01, 0x18],
+            vec![0x1b, 0x1f, 0x01, 0xf9],
+            vec![0x13, 0x53, 0x01, 0x77],
+        ] {
+            let f = parse_one(&v).expect("frame");
+            assert!(f.accepted(), "vector {v:02x?}");
+            assert_eq!(f.consumed, 4);
+        }
+    }
 
-        // SABM mux: address 0x03 (cr=1, dlci=0), control 0x3f, length 0.
-        let s = sabm(0, true);
-        assert_eq!(&s[..3], &[0x03, 0x3f, 0x01]);
+    #[test]
+    fn linux_kernel_uih_vectors_fcs_covers_address_and_control_only() {
+        // Plain UIH dlci 6 cr=1, len 3 "ABC": 1b ef 07 41 42 43 8f
+        assert_eq!(uih(6, true, b"ABC", None), vec![0x1b, 0xef, 0x07, 0x41, 0x42, 0x43, 0x8f]);
+        // Credit UIH dlci 6 cr=1, len 0, credit 15: 1b ff 01 0f 93
+        assert_eq!(uih(6, true, &[], Some(15)), vec![0x1b, 0xff, 0x01, 0x0f, 0x93]);
+        // Credit UIH dlci 6 cr=0, credit 15: 19 ff 01 0f 49
+        assert_eq!(uih(6, false, &[], Some(15)), vec![0x19, 0xff, 0x01, 0x0f, 0x49]);
+        // MCC MSC command dlci0 cr=1: 03 ef 09 e3 05 0b 8d 70 (FCS over addr+ctrl)
+        assert_eq!(mcc(true, true, 0x38, &[0x0b, 0x8d]), vec![0x03, 0xef, 0x09, 0xe3, 0x05, 0x0b, 0x8d, 0x70]);
+        // A truncated FCS or one computed over header+length must be rejected.
+        let mut good = uih(6, true, b"ABC", None);
+        let f = parse_one(&good).unwrap();
+        assert!(f.accepted());
+        // Flipping a payload octet does not affect the UIH FCS (not covered).
+        let mut payload_flip = good.clone();
+        payload_flip[4] ^= 0xff;
+        assert!(parse_one(&payload_flip).unwrap().accepted());
+        // Flipping the FCS octet is detected.
+        *good.last_mut().unwrap() ^= 0x01;
+        let bad = parse_one(&good).unwrap();
+        assert!(bad.valid && !bad.fcs_ok && !bad.accepted());
+        // The 3-octet (command style) FCS for 1b ef 07 is 0xf2, not 0x8f.
+        let wrong_scope = vec![0x1b, 0xef, 0x07, 0x41, 0x42, 0x43, 0xf2];
+        assert!(!parse_one(&wrong_scope).unwrap().accepted());
+    }
 
-        // Credit UIH: control 0xff, length 0, credit 15.
-        let c = uih(6, true, &[], Some(15));
-        assert_eq!(&c[..4], &[0x1b, 0xff, 0x01, 0x0f]);
-        assert_eq!(c.len(), 5);
+    #[test]
+    fn command_fcs_covers_length_octet() {
+        // Changing the length octet without recomputing FCS breaks a command frame.
+        // A 4-byte buffer that claims a 1-byte information field is incomplete.
+        let mut v = sabm(0, true);
+        v[2] = 0x03; // len 1
+        assert!(parse_one(&v).is_none());
+        // With the extra octet present, the original FCS (computed over length 0x01)
+        // no longer matches the length octet 0x03.
+        let with_info = [0x03u8, 0x3f, 0x03, 0x41, 0x1c];
+        let f = parse_one(&with_info).unwrap();
+        assert!(!f.fcs_ok && !f.valid && !f.accepted());
+        // UIH: the FCS covers only Address+Control, so the same FCS (0x8f for 1b ef)
+        // is valid with another length octet when the boundary defined by the length
+        // lines up with it: len 2, payload "AB".
+        let u = [0x1b, 0xef, 0x05, 0x41, 0x42, 0x8f];
+        let f = parse_one(&u).unwrap();
+        assert!(f.fcs_ok && f.accepted());
+        assert_eq!(f.payload, b"AB");
     }
 
     #[test]
@@ -274,6 +376,7 @@ mod tests {
         assert_eq!(f.credit, Some(15));
         assert_eq!(f.payload.len(), 0);
         assert_eq!(f.consumed, 5);
+        assert!(f.accepted());
         let parsed = parse_all(&mut v);
         assert_eq!(parsed.len(), 1);
         assert!(v.is_empty());
@@ -291,19 +394,25 @@ mod tests {
         assert_eq!(fs[0].dlci(), 6);
         assert_eq!(fs[0].credit, Some(15));
         assert_eq!(fs[0].payload, b"ABC");
+        assert!(fs[0].accepted());
         assert_eq!(fs[1].kind, Kind::Sabm);
         assert_eq!(fs[1].dlci(), 0);
+        assert!(fs[1].accepted());
         assert!(v.is_empty());
     }
 
     #[test]
-    fn perl_test_vector_plain_uih_no_credit() {
-        // case 3: plain UIH without P/F -> no credit byte, len 2 body AB
+    fn perl_test_vector_plain_uih_placeholder_fcs_is_not_accepted() {
+        // case 3 of the Perl test file: 03 ef 05 41 42 99 — its FCS octet was a
+        // placeholder (neither the 2-octet 0x70 nor the 3-octet 0xf2). Parsing
+        // must still recover the frame shape but mark the FCS invalid.
         let f = parse_one(&[0x03, 0xef, 0x05, 0x41, 0x42, 0x99]).expect("frame");
         assert_eq!(f.kind, Kind::Uih);
         assert_eq!(f.credit, None);
         assert_eq!(f.payload, b"AB");
         assert_eq!(f.consumed, 6);
+        assert!(f.valid);
+        assert!(!f.fcs_ok && !f.accepted());
     }
 
     #[test]
@@ -314,20 +423,63 @@ mod tests {
         }
         let f = parse_one(&full).unwrap();
         assert_eq!(f.payload, b"hello");
-        assert!(f.fcs_ok);
+        assert!(f.accepted());
         assert_eq!(f.consumed, full.len());
     }
 
     #[test]
-    fn two_octet_length() {
-        let payload = vec![0x5au8; 200];
-        let enc = uih(4, false, &payload, None);
-        // length 200 -> l0 = (200&0x7f)<<1 = 0x90, l1 = ((200>>7)<<1)|1 = 0x03
-        assert_eq!(&enc[..4], &[0x11, 0xef, 0x90, 0x03]);
-        let f = parse_one(&enc).unwrap();
-        assert_eq!(f.payload.len(), 200);
-        assert_eq!(f.payload, payload);
-        assert!(f.fcs_ok);
+    fn two_octet_length_matches_linux_btstack_wireshark() {
+        // len 128 -> l0 = 0x00, l1 = 0x01
+        // len 200 -> l0 = 0x90, l1 = 0x01
+        // len 300 -> l0 = 0x58, l1 = 0x02
+        // len 666 -> l0 = 0x34, l1 = 0x05
+        // len 0x7fff -> l0 = 0xfe, l1 = 0xff
+        for (len, l0, l1) in [(128usize, 0x00u8, 0x01u8), (200, 0x90, 0x01), (300, 0x58, 0x02), (666, 0x34, 0x05), (0x7fff, 0xfe, 0xff)] {
+            let payload = vec![0x5au8; len];
+            // dlci 4 cr=0 -> addr 0x11
+            let enc = uih(4, false, &payload, None);
+            assert_eq!(&enc[..4], &[0x11, 0xef, l0, l1], "len {len}");
+            assert_eq!(enc[len + 4], 0xbf, "FCS is over addr+ctrl only (len {len})");
+            let f = parse_one(&enc).unwrap();
+            assert_eq!(f.payload.len(), len);
+            assert!(f.accepted());
+            assert_eq!(f.consumed, enc.len());
+        }
+        // 127 stays single-octet: (127 << 1) | 1 = 0xff
+        let enc = uih(4, false, &vec![1u8; 127], None);
+        assert_eq!(enc[2], 0xff);
+        // Decoding the old (wrong) EA-style bytes 0x90 0x03 would give 200 too,
+        // but 0x58 0x05 decodes as 0x2c | (5 << 7) = 684, not 300.
+        let wrong = [0x11u8, 0xef, 0x58, 0x05];
+        let mut padded = wrong.to_vec();
+        padded.extend(std::iter::repeat(0).take(684));
+        padded.push(0xbf);
+        let f = parse_one(&padded).unwrap();
+        assert_eq!(f.payload.len(), 684);
+    }
+
+    #[test]
+    fn two_octet_length_is_invalid_on_commands() {
+        // A SABM with EA=0 length: structurally invalid and FCS cannot match.
+        let v = vec![0x03u8, 0x3f, 0x00, 0x00, 0x00];
+        let f = parse_one(&v).unwrap();
+        assert!(!f.valid && !f.fcs_ok && !f.accepted());
+        // Single-octet length with non-zero payload on a command is invalid too.
+        let v = vec![0x03u8, 0x3f, 0x03, 0x41, 0x1c];
+        let f = parse_one(&v).unwrap();
+        assert!(!f.valid && !f.accepted());
+        // Multi-octet address (EA=0) is not supported and marked invalid.
+        let mut v = sabm(6, true);
+        v[0] &= 0xfe;
+        let f = parse_one(&v).unwrap();
+        assert!(!f.valid && !f.accepted());
+    }
+
+    #[test]
+    fn fcs_table_matches_linux_rfcomm_crc_table() {
+        // Linux core.c rfcomm_crc_table[0..8] = 00 91 e3 72 07 96 e4 75
+        assert_eq!(&FCS_TABLE[..8], &[0x00, 0x91, 0xe3, 0x72, 0x07, 0x96, 0xe4, 0x75]);
+        assert_eq!(FCS_TABLE[0xff], 0xcf);
     }
 
     #[test]
@@ -347,7 +499,7 @@ mod tests {
         ];
         for c in cases {
             let f = parse_one(&c).expect("parse");
-            assert!(f.fcs_ok, "fcs mismatch for {c:02x?}");
+            assert!(f.accepted(), "fcs/valid mismatch for {c:02x?}");
             assert_eq!(f.consumed, c.len());
         }
     }
@@ -357,16 +509,11 @@ mod tests {
         // mcc(1,1,0x38, [0x0b,0x8d]) : addr=0x03 (cr=1,dlci0), ctrl=0xef,
         // mo = (0x38<<2)|(1<<1)|1 = 0xe3, len8(2) = 0x05, md = 0b 8d
         let m = mcc(true, true, 0x38, &[0x0b, 0x8d]);
-        assert_eq!(m[0], 0x03);
-        assert_eq!(m[1], 0xef);
-        assert_eq!(m[2], ((2 + 2) << 1) | 1);
-        assert_eq!(m[3], 0xe3);
-        assert_eq!(m[4], 0x05);
-        assert_eq!(&m[5..7], &[0x0b, 0x8d]);
+        assert_eq!(m, vec![0x03, 0xef, 0x09, 0xe3, 0x05, 0x0b, 0x8d, 0x70]);
         let f = parse_one(&m).unwrap();
         assert_eq!(f.kind, Kind::Uih);
         assert_eq!(f.dlci(), 0);
-        // decode MCC
+        assert!(f.accepted());
         let mo = f.payload[0];
         assert_eq!((mo >> 2) & 0x3f, 0x38);
         assert_eq!(mo & 2, 2);

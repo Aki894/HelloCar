@@ -114,6 +114,17 @@ pub fn return_projection_feedback() -> Vec<u8> {
     feedback_record("{\"type\":\"return-projection\"}")
 }
 
+/// Consumer -> receiver display pipeline status (P0-3). Stages: "prerolled",
+/// "playing", "error", "stopped", "exit". HelloCar exposes the last value as
+/// `consumer_display` in its status so the owner can emit a staged event.
+pub fn display_feedback(stage: &str) -> Vec<u8> {
+    let stage = match stage {
+        "prerolled" | "playing" | "error" | "stopped" | "exit" => stage,
+        _ => "error",
+    };
+    feedback_record(&format!("{{\"type\":\"display-status\",\"stage\":\"{stage}\"}}"))
+}
+
 /// Evdev (armv7 32-bit `input_event`, 16 bytes): type u16 @8, code u16 @10, value i32 @12.
 pub fn decode_event(buf: &[u8; 16]) -> (u16, u16, i32) {
     (
@@ -317,6 +328,17 @@ mod tests {
         assert!(s.contains("\"x\":1.0000") && s.contains("\"y\":0.0000") && s.contains("down\":true"));
         let up = touch_feedback(0.0, 0.0, false);
         assert_eq!(&up[16..], b"{\"type\":\"touch\",\"contacts\":[]}");
+    }
+
+    #[test]
+    fn display_feedback_layout_and_stage_filter() {
+        let r = display_feedback("playing");
+        let n = u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize;
+        assert_eq!(n, r.len() - 4);
+        assert_eq!(r[4], KIND_FEEDBACK);
+        assert_eq!(&r[16..], b"{\"type\":\"display-status\",\"stage\":\"playing\"}");
+        let bad = display_feedback("not a stage");
+        assert_eq!(&bad[16..], b"{\"type\":\"display-status\",\"stage\":\"error\"}");
     }
 
     #[test]

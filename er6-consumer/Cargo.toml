@@ -12,3 +12,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "hicar-consumer"
 path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.177"

@@ -21,19 +21,20 @@ pub(super) fn failure_code(op:&str,error:&str)->&'static str{
 fn uint(data:&[u8],p:&mut usize)->Result<u32>{wire::read_uint(data,p)?.ok_or("truncated resource integer".into())}
 fn append(out:&mut Vec<u8>,tag:u32,data:&[u8])->Result<()>{out.extend(wire::tlv(tag,data)?);Ok(())}
 
-pub struct Offer {ssid:String,bssid:String,password:String,owner:String,client:String,pub port:u32}
+pub struct Offer {ssid:String,bssid:String,password:String,owner:String,client:String,frequency:u32,pub port:u32}
 impl Offer {
     pub fn parse(v:&Value)->Result<Self>{
+        let frequency=number(v,"frequency")?;
         let out=Self{ssid:text(v,"ssid")?.into(),bssid:text(v,"bssid")?.into(),password:text(v,"password")?.into(),
-            owner:text(v,"owner_ip")?.into(),client:text(v,"client_ip")?.into(),port:number(v,"port")?};
+            owner:text(v,"owner_ip")?.into(),client:text(v,"client_ip")?.into(),frequency,port:number(v,"port")?};
         if !(1..=32).contains(&out.ssid.len())||!(8..=63).contains(&out.password.len())||!(1024..=65532).contains(&out.port)
-            ||!valid_mac(&out.bssid)||!(4900..=5900).contains(&number(v,"frequency")?){return Err("invalid network offer".into());}
+            ||!valid_mac(&out.bssid)||!(4900..=5900).contains(&out.frequency){return Err("invalid network offer".into());}
         for s in [&out.ssid,&out.password]{if !s.is_ascii()||s.bytes().any(|b|matches!(b,0|b'\n'|b'\r'|b'#')){return Err("invalid network text".into());}}
         let owner=out.owner.parse::<std::net::Ipv4Addr>().map_err(|_|"invalid owner address")?;
         let client=out.client.parse::<std::net::Ipv4Addr>().map_err(|_|"invalid client address")?;
         if owner==client||owner.octets()[..3]!=client.octets()[..3]||!owner.is_private()||!client.is_private(){return Err("invalid private network".into());}Ok(out)
     }
-    fn credentials(&self)->Vec<u8>{format!("{}##{}\n{}\n{}\n5745\n1##version:3##{}##2##hicarApIp:{}",self.client,self.ssid,self.bssid,self.password,self.port,self.owner).into_bytes()}
+    fn credentials(&self)->Vec<u8>{format!("{}##{}\n{}\n{}\n{}\n1##version:3##{}##2##hicarApIp:{}",self.client,self.ssid,self.bssid,self.password,self.frequency,self.port,self.owner).into_bytes()}
 }
 impl Drop for Offer{fn drop(&mut self){unsafe{super::crypto::wipe(self.password.as_mut_vec());}}}
 fn valid_mac(s:&str)->bool{let p=s.split(':').collect::<Vec<_>>();p.len()==6&&p.iter().all(|v|v.len()==2&&u8::from_str_radix(v,16).is_ok())}
@@ -55,7 +56,7 @@ impl Resource {
                         if caps.len()>=32||caps.insert(k,n).is_some(){return Err("duplicate/excess capability".into());}}
                     let accepted=caps.get(&2)==Some(&1)&&caps.get(&4)==Some(&1)&&caps.get(&5).is_some_and(|n|n&16!=0);
                     let mut result=wire::uint(3)?;result.extend(wire::uint(if accepted{1}else{255})?);
-                    if accepted{let mut role=vec![1];role.extend(wire::uint(5745)?);append(&mut result,3,&role)?;}
+                    if accepted{let mut role=vec![1];role.extend(wire::uint(self.offer.frequency)?);append(&mut result,3,&role)?;}
                     append(&mut replies,2,&result)?;self.negotiated=accepted;
                 },
                 (4,3)=>{
@@ -66,7 +67,7 @@ impl Resource {
                 (4,7)=>{
                     let channel=uint(&v,&mut p)?;let status=uint(&v,&mut p)?;let selected=wire::tlvs(&v[p..])?;
                     if !self.negotiated||channel!=3||status!=1||selected.len()!=1||selected[0].0!=3{return Err("invalid network selection".into());}
-                    let role=&selected[0].1;p=1;if role.first()!=Some(&2)||uint(role,&mut p)?!=5745||p!=role.len(){return Err("unsupported client role".into());}
+                    let role=&selected[0].1;p=1;if role.first()!=Some(&2)||uint(role,&mut p)?!=self.offer.frequency||p!=role.len(){return Err("unsupported client role".into());}
                     if self.pending.len()>=4{return Err("too many network commands".into());}self.pending.push((33,wire::tlv(1,&[])?));
                 },
                 (33,1|2|4)=>{
@@ -171,6 +172,7 @@ pub fn differential(v:&Value)->Result<Value>{
         // stalled native call after its bounded shutdown deadline.
         unsafe{libc::signal(libc::SIGTERM,libc::SIG_IGN);}
         let config=read(&mut socket)?.ok_or("missing private worker configuration")?;
+        if config["probe"]==true{let argv0=std::env::args().next().unwrap_or_default();send(&mut socket,&value!({"ok":true,"probe":true,"worker":"session-worker","argv0":argv0}))?;return Ok(());}
         let identity=Identity::load(Path::new(text(&config,"identity")?))?;let crypto=Crypto::load()?;
         let model=text(&config,"model")?;let own=identity.wire_id(model,text(&config,"address")?,&crypto)?;
         // The old Python runtime initializes HUKS with the persisted random ID,
@@ -315,4 +317,27 @@ pub fn differential(v:&Value)->Result<Value>{
     }
     #[test]fn negotiation_is_atomic_on_malformed_tlv(){let mut n=Negotiator::new(vec![65;64],Some(24)).unwrap();let mut r=Resource::new(offer());
         let mut payload=wire::tlv(1,&[2]).unwrap();payload.extend(wire::tlv(3,&[]).unwrap());assert!(n.respond(&Frame{kind:0,flags:0,options:vec![],payload},&mut r).is_err());assert_eq!(n.seen,0);}
+}
+#[cfg(test)]
+mod er6_tests {
+    use super::*;
+    fn offer(freq:u32)->Value{value!({"ssid":"ER6Hotspot","bssid":"AA:BB:CC:DD:EE:FF","password":"password123","owner_ip":"192.168.49.1","client_ip":"192.168.49.2","port":4005,"frequency":freq})}
+    #[test] fn offer_keeps_hotspot_frequency_and_validates_range(){
+        for f in [5180u32,5200,5745,5825]{let o=Offer::parse(&offer(f)).unwrap();let c=String::from_utf8(o.credentials()).unwrap();assert!(c.contains(&format!("\n{f}\n1##version:3##")),"credentials carry frequency {f}");}
+        assert!(Offer::parse(&offer(2412)).is_err());assert!(Offer::parse(&offer(6000)).is_err());
+    }
+    #[test] fn credentials_use_offer_frequency_not_5745(){
+        let o=Offer::parse(&offer(5180)).unwrap();let c=String::from_utf8(o.credentials()).unwrap();
+        assert!(c.contains("\n5180\n1##version:3##4005##2##hicarApIp:192.168.49.1"));assert!(!c.contains("5745"));
+    }
+    fn cap_frame()->Frame{let mut data=Vec::new();for (k,v) in [(2u32,1u32),(4,1),(5,16)]{data.extend(wire::uint(k).unwrap());data.extend(wire::uint(v).unwrap());}let mut v=wire::uint(3).unwrap();v.extend(wire::tlv(3,&data).unwrap());let payload=wire::tlv(1,&v).unwrap();Frame{kind:4,flags:0,options:vec![],payload}}
+    fn select_frame(freq:u32)->Frame{let mut role=vec![2u8];role.extend(wire::uint(freq).unwrap());let mut v=wire::uint(3).unwrap();v.extend(wire::uint(1).unwrap());v.extend(wire::tlv(3,&role).unwrap());let payload=wire::tlv(7,&v).unwrap();Frame{kind:4,flags:0,options:vec![],payload}}
+    #[test] fn negotiation_uses_offer_frequency(){
+        let mut r=Resource::new(Offer::parse(&offer(5180)).unwrap());r.authenticated=true;r.data_port=Some(4006);
+        let bytes=r.respond(&cap_frame()).unwrap().unwrap();
+        assert!(r.negotiated);let has=|hay:&[u8],needle:&[u8]|hay.windows(needle.len()).any(|w|w==needle);assert!(has(&bytes,&wire::uint(5180).unwrap()),"role response must carry the hotspot frequency");assert!(!has(&bytes,&wire::uint(5745).unwrap()));
+        r.respond(&select_frame(5180)).unwrap();assert_eq!(r.pending().len(),1);
+        let mut r2=Resource::new(Offer::parse(&offer(5180)).unwrap());r2.authenticated=true;r2.data_port=Some(4006);r2.respond(&cap_frame()).unwrap().unwrap();
+        assert!(r2.respond(&select_frame(5745)).is_err());
+    }
 }
