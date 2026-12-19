@@ -424,10 +424,20 @@ impl Radio{
         if self.c.manage_controller{let settings=mgmt(self.index()?,4,&[],Duration::from_secs(3))?;if settings.len()<17{return Err("truncated controller information".into());}let current=u32::from_le_bytes(settings[13..17].try_into().unwrap());
             self.restore_bondable=current&16==0;self.restore_connectable=current&2==0;
             if self.restore_bondable{self.setting(9,16,true,Duration::from_secs(3))?;}if self.restore_connectable{self.setting(7,2,true,Duration::from_secs(3))?;}}
-        // user-space RFCOMM (L2CAP PSM 3) + SDP (PSM 1) listeners replace BlueZ
-        // ProfileManager1 (kernel has no rfcomm.ko; see hicar::user_rfcomm).
+        // user-space RFCOMM (L2CAP PSM 3) listener replaces kernel RFCOMM (kernel has no rfcomm.ko; see hicar::user_rfcomm).
         self.listeners=Some(start_listeners(self.c.channel)?);
-        let p=self.c.adapter.clone();self.bluez(&p,"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])])?;self.advertisement=true;self.activated=true;
+        // SDP: register FE35/FE36 records with the BlueZ SDP server (it owns PSM 1).
+        // No "Channel" option: BlueZ registers the ServiceRecord without opening a kernel RFCOMM socket.
+        for (suffix,uuid,channel,business) in [("business",FE36,self.c.channel+1,true),("profile",FE35,self.c.channel,false)]{
+            self.bluez("/org/bluez","org.bluez.ProfileManager1","RegisterProfile",vec![path(&format!("{ROOT}/{suffix}")),text(uuid),dict(vec![("Name",text(if business{"NearbyBusinessSocket"}else{"NearbyServerSocket"})),("ServiceRecord",text(&service_record(channel,uuid))),("RequireAuthentication",Arg::Bool(false)),("RequireAuthorization",Arg::Bool(false))])])?;
+            if business{self.business=true;}else{self.profile=true;}
+        }
+        let p=self.c.adapter.clone();
+        match self.bluez(&p,"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])]){
+            Ok(_)=>{self.advertisement=true;}
+            Err(e)=>eprintln!("[radio] LE advertising unavailable (continuing without it): {e}"),
+        }
+        self.activated=true;
         if let Some(peer)=self.state.wake_peer.clone(){self.reconnect_allowed=self.property("org.bluez",&peer,"org.bluez.Device1","Paired").ok().and_then(|v|v.boolean())==Some(true);}Ok(())
     }
     fn reconnect(&mut self)->Result<()>{

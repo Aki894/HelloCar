@@ -261,11 +261,8 @@ fn format_mac(bdaddr: &[u8; 6]) -> String {
 pub fn start_listeners(channel: u16) -> Result<Listeners> {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Incoming>();
-    let stop_sdp = stop.clone();
-    thread::Builder::new()
-        .name("sdp-server".into())
-        .spawn(move || sdp_loop(channel, stop_sdp))
-        .map_err(|_| "cannot spawn SDP server")?;
+    // SDP records are served by the BlueZ SDP server (ProfileManager1 ServiceRecord, no Channel);
+    // the user-space sdp_loop is kept for reference only.
     let stop_rf = stop.clone();
     thread::Builder::new()
         .name("rfcomm-listen".into())
@@ -274,6 +271,7 @@ pub fn start_listeners(channel: u16) -> Result<Listeners> {
     Ok(Listeners { rx, stop })
 }
 
+#[allow(dead_code)]
 fn sdp_loop(channel: u16, stop: Arc<AtomicBool>) {
     let listener = match l2cap::listen_sdp() {
         Ok(l) => l,
