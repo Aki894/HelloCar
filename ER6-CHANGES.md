@@ -79,3 +79,27 @@ Notes:
   sha256 `bc1b7e8a981c20214f5d36ecb5db12c8b9e562991f4f49a88e3b0f736de0b4f0` (1,228,036 bytes).
   Smoke-tested with qemu-arm + the Debian 12 glibc 2.36 sysroot: `--help` / `--version` OK.
 - If crates.io is slow: `cargo --config 'source.crates-io.replace-with="rsproxy-sparse"' --config 'source.rsproxy-sparse.registry="sparse+https://rsproxy.cn/index/"' ...`.
+
+## er6-consumer (`er6-consumer/`)
+
+Rust (std only, no deps) consumer for HelloCar's `media.sock` (records: u32 LE N | kind | flags | reserved | pts_us | payload).
+
+- Listens on `--live-socket /run/hellocar/media.sock` (Unix stream server), accepts the receiver.
+- Video (kind 2, H.264 Annex B) -> stdin of `gst-launch-1.0 -q fdsrc ! video/x-h264,stream-format=byte-stream ! h264parse !
+  ducatih264decvpe ! videoconvert ! waylandsink sync=false` (env `XDG_RUNTIME_DIR=/data/wayland`, `WAYLAND_DISPLAY=wayland-0`
+  if unset) — the same pipeline host_er6.js verified on this unit (no videoscale: ducatih264decvpe hangs).
+- Audio (kind 3, PCM s16le 44100 stereo) -> stdin of `aplay -q -D default -f S16_LE -r 44100 -c 2 -t raw -`
+  (ALSA default = card0 IIS0, the audible sink per host_er6.js); kind 5 audio on/off honoured.
+- kind 6 video fence -> restart the gst pipeline; kind 4/7/8 logged; kind 1 config logged.
+- Touch `/dev/input/event5` (16-byte armv7) state machine (slot 0, ABS_MT_POSITION_X/Y, TRACKING_ID, BTN_TOUCH, SYN_DROPPED) ->
+  kind 129 `{"type":"touch","contacts":[{"x":..,"y":..,"down":true}]}` / release `contacts:[]`, normalized over
+  `--touch-area MINX,MINY,MAXX,MAXY` (default `0,0,959,1279`, full screen — set to the video rectangle once layout is known).
+- Keys `/dev/input/event0`: 402 -> 9 previous, 403 -> 8 next, 164 -> 7 play/pause, 139 -> 0 home, 169 -> 2 confirm
+  (provisional mapping, verify on car) -> kind 129 `{"type":"key-press","code":N}`.
+- Options: `--video-cmd`, `--audio-cmd`, `--no-video`, `--no-audio`, `--no-input`, `--touch-dev`, `--key-dev`,
+  `--record DIR` (dumps `video.h264` / `audio.s16le` for protocol validation).
+- armv7 build: same toolchain/sysroot recipe as above (`cargo build --release --target armv7-unknown-linux-gnueabihf`
+  inside `er6-consumer/`): 633,904 bytes, sha256 `7598ea859293ea3218f9cc57e737946f8e250d0f288a253840676c132ee6e239`,
+  symbols <= GLIBC_2.34. Unit tests 9/9; fake-receiver smoke test dumped video/audio and logged fence/return_to_car.
+- Not implemented: mic uplink (kind 7 / 130), return_to_car action (logged only), touch mapping for the 800x480-in-960x1280
+  layout, mute/volume key sync (ER6 runs its own AudioManager; host_er6.js used am-keysync.sh — not wired here).

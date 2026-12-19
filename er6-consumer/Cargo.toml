@@ -1,0 +1,14 @@
+[package]
+name = "hicar-consumer"
+version = "0.1.0"
+edition = "2021"
+description = "ER6 HiCar media consumer: listens on HelloCar media.sock, displays H.264 via GStreamer waylandsink, plays PCM via aplay, maps ER6 touch/keys to feedback records"
+license = "MIT"
+
+[lib]
+name = "hicar_consumer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hicar-consumer"
+path = "src/main.rs"
