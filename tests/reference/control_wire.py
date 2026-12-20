@@ -252,7 +252,7 @@ class Session:
                             service = dict(deviceId=self.device_info['deviceId'],
                                            deviceName=self.device_info['deviceName'],
                                            serviceId='display1', serviceType=8,
-                                           properties={'4001': 1.0, '1009': 800, '1010': 480},
+                                           properties={'4001': 1.0, '1009': 960, '1010': 1280},
                                            status={})
                             self.send_business(3, 0xffffffff, pack_uint(102) + json.dumps(
                                 service, separators=(',', ':')).encode('utf-8'))

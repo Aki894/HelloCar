@@ -209,7 +209,7 @@ impl Session{
         if !matches!(action,202|203){return Err("invalid display service state".into());}
         let id=self.device_info["deviceId"].as_str().ok_or("missing display device identifier")?;
         let name=self.device_info["deviceName"].as_str().unwrap_or("HelloCar");
-        let service=json!({"deviceId":id,"deviceName":name,"serviceId":"display1","serviceType":8,"properties":{"4001":1.0,"1009":800,"1010":480},"status":{}});
+        let service=json!({"deviceId":id,"deviceName":name,"serviceId":"display1","serviceType":8,"properties":{"4001":1.0,"1009":super::SCREEN_WIDTH,"1010":super::SCREEN_HEIGHT},"status":{}});
         let mut payload=wire::uint(103)?;payload.extend(action.to_be_bytes());payload.extend(ascii_json(&service)?);
         self.business(3,u32::MAX,&payload)?;self.display_paused=action==202;Ok(())
     }
@@ -254,7 +254,7 @@ impl Session{
                 104=>{if !self.device_exchanged||body.len()-pos!=4{return Err("invalid service discovery request".into());}let mask=u32::from_be_bytes(body[pos..].try_into().unwrap());events.push(json!({"service_request_mask":mask}));
                     for service_type in [8,4,2,256,512]{if mask&service_type==0||service_type==4&&self.speaker.is_none()||matches!(service_type,2|256|512)&&self.services.is_empty(){continue;}
                         let id=self.device_info.get("deviceId").and_then(Value::as_str).ok_or("missing local device identifier")?;let name=self.device_info.get("deviceName").and_then(Value::as_str).ok_or("missing local device name")?;
-                        let service=if service_type==8{json!({"deviceId":id,"deviceName":name,"serviceId":"display1","serviceType":8,"properties":{"4001":1.0,"1009":800,"1010":480},"status":{}})}else{let microphone=matches!(service_type,2|256);let service_id=match service_type{2=>"mic1",256=>"modemMic",512=>"modemSpeaker",_=>"speaker1"};let rates=if microphone{"48000"}else if service_type==4{"48000,44100"}else{"48000,44100,16000,8000"};json!({"deviceId":id,"deviceName":name,"serviceId":service_id,"serviceType":service_type,"properties":{"2003":rates,"2004":"1","2005":"12"},"status":{}})};
+                        let service=if service_type==8{json!({"deviceId":id,"deviceName":name,"serviceId":"display1","serviceType":8,"properties":{"4001":1.0,"1009":super::SCREEN_WIDTH,"1010":super::SCREEN_HEIGHT},"status":{}})}else{let microphone=matches!(service_type,2|256);let service_id=match service_type{2=>"mic1",256=>"modemMic",512=>"modemSpeaker",_=>"speaker1"};let rates=if microphone{"48000"}else if service_type==4{"48000,44100"}else{"48000,44100,16000,8000"};json!({"deviceId":id,"deviceName":name,"serviceId":service_id,"serviceType":service_type,"properties":{"2003":rates,"2004":"1","2005":"12"},"status":{}})};
                         let mut payload=wire::uint(102)?;payload.extend(ascii_json(&service)?);self.business(3,u32::MAX,&payload)?;events.push(json!({"service_announced":service_type}));
                     }
                 },_=>{},

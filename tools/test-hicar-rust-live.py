@@ -163,7 +163,7 @@ while True:
             live.settimeout(4)
             until_frame(live, 4, lambda f: f[1] == 0)
             configured = until_frame(live, 1)
-            assert struct.unpack('<III', configured[3]) == (800, 480, 30)
+            assert struct.unpack('<III', configured[3]) == (960, 1280, 30)
             rpc(ipc, dict(op='set-video', media_port=video_server.getsockname()[1],
                 input_port=input_server.getsockname()[1]))
             video, _ = video_server.accept()

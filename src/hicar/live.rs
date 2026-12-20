@@ -1,7 +1,7 @@
 //! HiCar media IO owner. Only configuration/statistics use private JSON IPC.
 #[cfg(unix)]
 mod unix {
-use super::super::{Result,crypto::{Crypto,wipe},media,unhex};
+use super::super::{Result,SCREEN_HEIGHT,SCREEN_WIDTH,crypto::{Crypto,wipe},media,unhex};
 use serde_json::{Value,json};
 use std::{collections::{VecDeque,BTreeSet,BTreeMap},io::{Read,Write,ErrorKind},net::{Ipv4Addr,SocketAddrV4,TcpStream,UdpSocket},
     os::{fd::{AsRawFd,FromRawFd,OwnedFd},unix::net::UnixStream},path::{Path,PathBuf},process::{Child,ChildStdin,ChildStdout,Command,Stdio},time::{Duration,Instant}};
@@ -45,7 +45,7 @@ impl Link{
         // its suffix preserves framing without dropping the phone session.
         self.prune(2);self.prune(6);self.wait_key=true;self.push(6,0,&[],0);
     }
-    fn session(&mut self,active:bool){if self.queue.iter().any(|v|v.offset>0){self.disconnect();}self.active=active;self.established=false;self.clear();self.push(4,u8::from(active),&[],0);self.push(1,0,&[800u32.to_le_bytes(),480u32.to_le_bytes(),30u32.to_le_bytes()].concat(),0);if self.audio{self.push(5,self.audio_role,&[1],0);}if active{if let Some(v)=self.microphone.clone(){self.push(7,0,&v,0);}}else{self.microphone=None;self.mic_pcm.clear();}}
+    fn session(&mut self,active:bool){if self.queue.iter().any(|v|v.offset>0){self.disconnect();}self.active=active;self.established=false;self.clear();self.push(4,u8::from(active),&[],0);self.push(1,0,&[SCREEN_WIDTH.to_le_bytes(),SCREEN_HEIGHT.to_le_bytes(),30u32.to_le_bytes()].concat(),0);if self.audio{self.push(5,self.audio_role,&[1],0);}if active{if let Some(v)=self.microphone.clone(){self.push(7,0,&v,0);}}else{self.microphone=None;self.mic_pcm.clear();}}
     fn audio(&mut self,active:bool){self.audio=active;self.prune(3);self.push(5,self.audio_role,&[u8::from(active)],0);}
     fn microphone(&mut self,generation:u64,active:bool){let v=json!({"generation":generation,"active":active,"sample_rate":16000,"channels":1}).to_string().into_bytes();self.microphone=active.then(||v.clone());self.mic_pcm.clear();self.push(7,0,&v,0);}
     fn media(&mut self,kind:u8,data:&[u8],pts:u64,key:bool)->bool{
@@ -187,7 +187,7 @@ struct Engine{
     uplink:Option<super::super::uplink::Uplink>,mic_generation:u64,mic_packets:u64,mic_service:Option<String>,mic_port:Option<u16>,mic_retry:Option<Instant>,mic_failures:u8,mic_epoch_packets:u64,mic_next_sequence:u16,mic_next_capture_us:Option<u64>,
     key:Vec<u8>,crypto:Crypto,local:Ipv4Addr,peer:Ipv4Addr,audio_binary:PathBuf,udp:UdpSocket,link:Link,
     video:Option<TcpStream>,video_bytes:Vec<u8>,video_decoder:media::Video,video_open:bool,video_ended:bool,
-    input:Option<TcpStream>,input_port:Option<u16>,input_queue:VecDeque<InputPacket>,contact:Option<(u16,u16)>,keys:BTreeSet<String>,input_next:Instant,input_start:Instant,
+    input:Option<TcpStream>,input_port:Option<u16>,input_queue:VecDeque<InputPacket>,contact:Option<(u16,u16)>,keys:BTreeSet<String>,input_next:Instant,input_start:Instant,input_dropped:u64,
     audio_ports:BTreeMap<String,u16>,audio:media::Audio,audio_ready:bool,audio_generation:u64,decoders:BTreeMap<u32,Decoder>,playout:AudioPlayout,parameters:[Option<Vec<u8>>;2],
     clock:Option<Clock>,clock_offset:Option<i64>,clock_updated:Option<u64>,clock_rtt:Option<i64>,video_frames:u64,epoch_video_frames:u64,key_frames:u64,input_events:u64,return_projection:u64,audio_frames:u64,pcm_blocks:u64,invalid:u64,audio_resets:u64,consumer_display:String,
 }
@@ -202,9 +202,9 @@ impl Engine{
         let mut key=unhex(string(config,"key")?)?;if !matches!(key.len(),16|32){wipe(&mut key);return Err("invalid authenticated media key".into());}
         if let Some(Value::String(text))=config.get_mut("key"){unsafe{wipe(text.as_bytes_mut());}}
         if key.len()>16{wipe(&mut key[16..]);key.truncate(16);}
-        Ok(Self{uplink:None,mic_generation:0,mic_packets:0,mic_service:None,mic_port:None,mic_retry:None,mic_failures:0,mic_epoch_packets:0,mic_next_sequence:0,mic_next_capture_us:None,key,crypto,local,peer,audio_binary,udp,link:Link::new(source),video:None,video_bytes:vec![],video_decoder:media::Video::new(),video_open:false,video_ended:false,input:None,input_port:None,input_queue:VecDeque::new(),contact:None,keys:BTreeSet::new(),input_next:Instant::now(),input_start:Instant::now(),audio_ports:BTreeMap::new(),audio:media::Audio::new(),audio_ready:false,audio_generation:0,decoders:BTreeMap::new(),playout:AudioPlayout::default(),parameters:[None,None],clock:None,clock_offset:None,clock_updated:None,clock_rtt:None,video_frames:0,epoch_video_frames:0,key_frames:0,input_events:0,return_projection:0,audio_frames:0,pcm_blocks:0,invalid:0,audio_resets:0,consumer_display:"none".into()})
+        Ok(Self{uplink:None,mic_generation:0,mic_packets:0,mic_service:None,mic_port:None,mic_retry:None,mic_failures:0,mic_epoch_packets:0,mic_next_sequence:0,mic_next_capture_us:None,key,crypto,local,peer,audio_binary,udp,link:Link::new(source),video:None,video_bytes:vec![],video_decoder:media::Video::new(),video_open:false,video_ended:false,input:None,input_port:None,input_queue:VecDeque::new(),contact:None,keys:BTreeSet::new(),input_next:Instant::now(),input_start:Instant::now(),input_dropped:0,audio_ports:BTreeMap::new(),audio:media::Audio::new(),audio_ready:false,audio_generation:0,decoders:BTreeMap::new(),playout:AudioPlayout::default(),parameters:[None,None],clock:None,clock_offset:None,clock_updated:None,clock_rtt:None,video_frames:0,epoch_video_frames:0,key_frames:0,input_events:0,return_projection:0,audio_frames:0,pcm_blocks:0,invalid:0,audio_resets:0,consumer_display:"none".into()})
     }
-    fn state(&self)->Value{json!({"active":self.link.active&&self.link.socket.is_some()&&self.link.established,"connected":self.link.socket.is_some(),"waiting_key":self.link.wait_key,"video_open":self.video_open,"video_ended":self.video_ended,"input_connected":self.input.is_some(),"video_frames":self.video_frames,"epoch_video_frames":self.epoch_video_frames,"key_frames":self.key_frames,"audio_frames":self.audio_frames,"pcm_blocks":self.pcm_blocks,"input_events":self.input_events,"return_projection":self.return_projection,"audio_generation":self.audio_generation,"audio_ready":self.audio_ready,"audio_packets":self.audio.packets,"audio_lost":self.audio.lost,"audio_duplicates":self.audio.duplicates,"rejected":self.invalid,"audio_resets":self.audio_resets,"audio_underruns":self.playout.underruns,"mix_late":self.playout.late,"pcm_queued_blocks":self.decoders.values().map(|d|d.pcm.len()/PCM).sum::<usize>(),"pending":self.link.queue.len(),"pending_bytes":self.link.size,"sent":self.link.sent,"dropped":self.link.dropped,"reconnects":self.link.reconnects,"clock_offset_us":self.clock_offset,"clock_updated_us":self.clock_updated,"clock_rtt_us":self.clock_rtt,"microphone_active":self.uplink.is_some(),"microphone_retry_pending":self.mic_retry.is_some(),"microphone_retry_failures":self.mic_failures,"microphone_packets":self.mic_packets,"audio_streams":self.decoders.len(),"call_active":self.link.audio_role==3&&(self.audio_ready||self.mic_service.as_deref()==Some("modemMic")),"consumer_display":self.consumer_display})}
+    fn state(&self)->Value{json!({"active":self.link.active&&self.link.socket.is_some()&&self.link.established,"connected":self.link.socket.is_some(),"waiting_key":self.link.wait_key,"video_open":self.video_open,"video_ended":self.video_ended,"input_connected":self.input.is_some(),"input_port":self.input_port,"input_dropped":self.input_dropped,"video_frames":self.video_frames,"epoch_video_frames":self.epoch_video_frames,"key_frames":self.key_frames,"audio_frames":self.audio_frames,"pcm_blocks":self.pcm_blocks,"input_events":self.input_events,"return_projection":self.return_projection,"audio_generation":self.audio_generation,"audio_ready":self.audio_ready,"audio_packets":self.audio.packets,"audio_lost":self.audio.lost,"audio_duplicates":self.audio.duplicates,"rejected":self.invalid,"audio_resets":self.audio_resets,"audio_underruns":self.playout.underruns,"mix_late":self.playout.late,"pcm_queued_blocks":self.decoders.values().map(|d|d.pcm.len()/PCM).sum::<usize>(),"pending":self.link.queue.len(),"pending_bytes":self.link.size,"sent":self.link.sent,"dropped":self.link.dropped,"reconnects":self.link.reconnects,"clock_offset_us":self.clock_offset,"clock_updated_us":self.clock_updated,"clock_rtt_us":self.clock_rtt,"microphone_active":self.uplink.is_some(),"microphone_retry_pending":self.mic_retry.is_some(),"microphone_retry_failures":self.mic_failures,"microphone_packets":self.mic_packets,"audio_streams":self.decoders.len(),"call_active":self.link.audio_role==3&&(self.audio_ready||self.mic_service.as_deref()==Some("modemMic")),"consumer_display":self.consumer_display})}
     fn stop_audio(&mut self){self.audio_ready=false;self.decoders.clear();self.playout.reset();self.link.audio(false);}
     fn reset_decoder(&mut self,id:u32){self.decoders.remove(&id);self.audio_resets+=1;if self.decoders.is_empty()&&self.link.audio_role!=3{self.link.audio(false);}}
     fn stop_microphone(&mut self){self.mic_service=None;self.mic_port=None;self.mic_retry=None;self.mic_failures=0;self.mic_next_sequence=0;self.mic_next_capture_us=None;if self.uplink.take().is_some(){self.link.microphone(self.mic_generation,false);}self.link.mic_pcm.clear();}
@@ -252,9 +252,11 @@ impl Engine{
         "set-video"=>{
             self.consumer_display="none".into();
             if self.video.is_some(){return Err("video transport already open".into());}
-            let video=connect(self.local,self.peer,port(v,"media_port")?,Duration::from_secs(2))?;
+            let media_port=port(v,"media_port")?;
+            let video=connect(self.local,self.peer,media_port,Duration::from_secs(2))?;
             let input_port=if v["input_port"].is_null(){None}else{Some(port(v,"input_port")?)};
             let input=if let Some(p)=input_port{Some(connect(self.local,self.peer,p,Duration::from_secs(2))?)}else{None};
+            eprintln!("[media] set-video media_port={media_port} input_port={input_port:?} input_connected={}",input.is_some());
             self.video=Some(video);self.input=input;self.input_port=input_port;self.video_open=true;self.video_ended=false;self.epoch_video_frames=0;self.video_decoder=media::Video::new();self.parameters=[None,None];self.input_start=Instant::now();
         },
         "audio-begin"=>{self.stop_audio();if self.link.audio_role==3&&self.mic_service.as_deref()==Some("modemMic"){self.link.audio(true);}self.audio_generation=self.audio_generation.checked_add(1).ok_or("audio generation exhausted")?;self.audio=media::Audio::new();},
@@ -329,7 +331,7 @@ impl Engine{
         if v["type"]=="keyframe"{self.link.recover();return;}
         if self.input.is_none(){
             if self.video_open{if let Some(port)=self.input_port{self.input=connect(self.local,self.peer,port,Duration::from_millis(100)).ok();if self.input.is_some(){self.release_inputs();}}}
-            if self.input.is_none(){return;}
+            if self.input.is_none(){self.input_dropped+=1;return;}
         }
         if self.input_queue.len()>=32{self.release_inputs();return;}
         if v["type"]=="key-press"{
@@ -340,9 +342,9 @@ impl Engine{
             let (xy,action)=if contacts.is_empty(){let Some(xy)=self.contact.take()else{return;};(xy,1)}else{
                 let point=&contacts[0];let (Some(x),Some(y),Some(down))=(point["x"].as_f64(),point["y"].as_f64(),point["down"].as_bool())else{return;};
                 if !x.is_finite()||!y.is_finite()||!(0.0..=1.0).contains(&x)||!(0.0..=1.0).contains(&y){return;}
-                let xy=((x*800.0) as u16,(y*480.0) as u16);let xy=(xy.0.min(799),xy.1.min(479));let action=if down{if self.contact.is_some(){2}else{0}}else{1};self.contact=down.then_some(xy);(xy,action)
+                let xy=((x*SCREEN_WIDTH as f64) as u16,(y*SCREEN_HEIGHT as f64) as u16);let xy=(xy.0.min((SCREEN_WIDTH-1) as u16),xy.1.min((SCREEN_HEIGHT-1) as u16));let action=if down{if self.contact.is_some(){2}else{0}}else{1};self.contact=down.then_some(xy);(xy,action)
             };
-            if let Ok(body)=media::touch(xy.0,xy.1,action,self.input_start.elapsed().as_millis() as u32){self.queue_input(body,Duration::from_millis(if action==1{40}else{20}),None);self.input_events+=1;}
+            if let Ok(body)=media::touch(xy.0,xy.1,action,self.input_start.elapsed().as_millis() as u32){self.queue_input(body,Duration::from_millis(if action==1{40}else{20}),None);self.input_events+=1;if self.input_events==1{eprintln!("[media] first touch feedback delivered x={} y={} action={}",xy.0,xy.1,action);}}
         }
     }
     fn flush_input(&mut self){

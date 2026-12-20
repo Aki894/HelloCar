@@ -86,7 +86,7 @@ pub fn local_rtp_time(timestamp:u32,now:u64,offset:i64,updated:u64)->Option<u64>
     ((peer+delta)*1000000).div_euclid(90000).checked_sub(offset as i128)?.try_into().ok()
 }
 pub fn touch(x:u16,y:u16,action:u8,elapsed:u32)->Result<Vec<u8>>{
-    if x>=800||y>=480||action>2{return Err("invalid negotiated touch".into());}
+    if x>=super::SCREEN_WIDTH as u16||y>=super::SCREEN_HEIGHT as u16||action>2{return Err("invalid negotiated touch".into());}
     let mut out=vec![action,0,11,1,0];out.extend(x.to_be_bytes());out.extend(y.to_be_bytes());out.extend(elapsed.to_be_bytes());out.push(0);Ok(out)
 }
 pub fn key(name:&str,down:bool)->Result<Vec<u8>>{
@@ -130,6 +130,6 @@ impl Video {
     #[test]fn clock_wrap_and_input(){let now=900000000000;let offset=123456789;let stamp=(((now+offset)*90000)/1000000) as u32;
         assert!(local_rtp_time(stamp,now,offset as i64,now).unwrap().abs_diff(now)<12);
         assert!(local_rtp_time(stamp,now+60000001,offset as i64,now).is_none());
-        assert_eq!(touch(400,240,2,99).unwrap()[0],2);assert!(touch(800,1,0,0).is_err());assert_eq!(key("enter",false).unwrap()[0],4);
+        assert_eq!(touch(400,240,2,99).unwrap()[0],2);assert_eq!(touch(959,1279,2,99).unwrap()[0],2);assert!(touch(960,1,0,0).is_err());assert!(touch(1,1280,0,0).is_err());assert_eq!(key("enter",false).unwrap()[0],4);
     }
 }

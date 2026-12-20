@@ -116,7 +116,8 @@ impl Session{
                         let body=std::str::from_utf8(&m.body).map_err(|_|"invalid HiSight capability request")?;
                         if !body.is_ascii(){return Err("invalid HiSight capability request".into());}
                         let requested:std::collections::BTreeSet<_>=body.lines().filter(|l|!l.trim().is_empty()).map(|l|l.split(':').next().unwrap().trim()).collect();
-                        let capabilities=[("his_version","1.0"),("his_video_formats","codecs 1;fps 30;gop 30;bitrate 2000000;vbr-min 1000000;vbr-max 3000000;dpi 160;scr-w 800;scr-h 480;width 800;height 480"),("his_audio_codecs","1"),("his_device_type","device_type 4;subtype 0;"),("his_uibc_capability","input_category_list=GENERIC;generic_cap_list=left_point_down, left_point_up, left_move, left_key_down, left_key_up;")];
+                        let video_formats=format!("codecs 1;fps 30;gop 30;bitrate 2000000;vbr-min 1000000;vbr-max 3000000;dpi 160;scr-w {w};scr-h {h};width {w};height {h}",w=super::SCREEN_WIDTH,h=super::SCREEN_HEIGHT);
+                        let capabilities=[("his_version","1.0".to_string()),("his_video_formats",video_formats),("his_audio_codecs","1".to_string()),("his_device_type","device_type 4;subtype 0;".to_string()),("his_uibc_capability","input_category_list=GENERIC;generic_cap_list=left_point_down, left_point_up, left_move, left_key_down, left_key_up;".to_string())];
                         let body=capabilities.iter().filter(|(k,_)|requested.contains(k)).map(|(k,v)|format!("{k}: {v}\r\n")).collect::<String>();
                         self.queue(message("RTSP/1.0 200 OK",seq,body.as_bytes(),&[])?,false)?;events.push(json!({"capabilities_replied":true,"requested":requested}));
                     },

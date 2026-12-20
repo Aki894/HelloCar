@@ -126,7 +126,7 @@ class Session:
                     capabilities = {
                         'his_version': '1.0',
                         'his_video_formats': ('codecs 1;fps 30;gop 30;bitrate 2000000;'
-                            'vbr-min 1000000;vbr-max 3000000;dpi 160;scr-w 800;scr-h 480;width 800;height 480'),
+                            'vbr-min 1000000;vbr-max 3000000;dpi 160;scr-w 960;scr-h 1280;width 960;height 1280'),
                         'his_audio_codecs': '1',
                         'his_device_type': 'device_type 4;subtype 0;',
                         'his_uibc_capability': ('input_category_list=GENERIC;generic_cap_list='

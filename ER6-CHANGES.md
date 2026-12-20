@@ -231,3 +231,18 @@ Artifacts: armv7 hellocar 1,338,628 B sha256 `3a305569c5904db3c67650dfafe3aefffd
 - **问题 2：worker 侧 auth 失败原因细分**（`src/hicar/session.rs`、`src/hicar/backend.rs`）：`failure_code` 增加静态信封/JSON 分类 `auth_sequence`、`auth_operation`、`auth_envelope_metadata`、`auth_envelope_not_object`、`auth_data_type`、`auth_body_not_object`、`auth_invalid_json`、`auth_json_limit`、`auth_before_identity`、`auth_native_response`、`auth_native_text`（两个通用 JSON 错误仅在 `op=="auth"` 时归类）；owner `safe_failure` 接受这些 token，`auth_worker_error.reason` / `auth_parse_stopped.reason` 不再一律 `auth_envelope`。
 - 更正审查结论：`safe_failure` 里 `auth_not_json_object` 等原始字符串条目不是死代码——owner 侧 `step_channels` 会把 `json::Stream`/`json::parse` 的静态错误送入 `safe_failure` 并以 `auth_parse_stopped.reason` 输出；缺口只在 worker 侧信封错误被 `failure_code` 压成 `auth_envelope`。
 - 测试：新增 `hotspot_frequency_never_replaces_a_reported_reading`；`failure_code`/`safe_failure` 单测扩展（含 worker token ↔ owner 映射一致性断言）。hellocar `--lib` 79/79、backend harness PASS（home-ai，stable 1.100.1；固定工具链 1.90.0 在该机未安装）。未做 ARM 交叉编译与 qemu，未构建新包。
+
+## 2026-12-20 v11：适配 ER6 竖屏 960×1280 全屏与触控坐标（电脑侧，待实车验证）
+
+v10 实车已完整投屏（`tcp_connected` → `session_established` → `hisight_connected` → `media_received`），但手机按 800×480 横屏编码，ER6 中控实际是 960×1280 竖屏（HDMI-A-1，见 LinuxPlay 实车记录），导致画面不全屏、触摸坐标错位（consumer 按全屏 0..959×0..1279 归一化，live 再乘 800×480）。
+
+- `src/hicar/mod.rs`：统一常量 `SCREEN_WIDTH=960`、`SCREEN_HEIGHT=1280`。
+- `src/hicar/hisight.rs`：`his_video_formats` 改为 `scr-w 960;scr-h 1280;width 960;height 1280`，让手机按竖屏 960×1280 渲染/编码（HiCar 支持竖屏，见 AutoKit 竖屏说明）。
+- `src/hicar/dmsdp.rs`：display1 服务属性 `1009/1010` 由 800/480 改为 `SCREEN_WIDTH/SCREEN_HEIGHT`（服务发现/display_status 两处）。
+- `src/hicar/live.rs`：media.sock Config 记录由 800×480 改为 `SCREEN_WIDTH×SCREEN_HEIGHT`；touch 归一化映射改为 `x*SCREEN_WIDTH / y*SCREEN_HEIGHT`（clamp 959/1279）；增加输入诊断：`[media] set-video media_port=… input_port=… input_connected=…`、首个触摸 `[media] first touch feedback …`、state 增 `input_port/input_dropped`。
+- `src/hicar/media.rs`：UIBC touch 边界改为 960×1280。
+- 测试参照同步：`tests/reference/hisight.py`、`hisight_input.py`、`control_wire.py`、`tools/test-hicar-rust-live.py`。
+- 脚本（包内 `hellocar-session.sh`）：无 P2P-GO 接口时提示先打开车机热点；`wlan0` 连通外部 Wi-Fi/热点时打印 WARNING（不在脚本内断开，避免经 4445 操作时自杀；需操作者在连接前手动断开外部 Wi-Fi，并先打开车机热点）。
+- 测试：hellocar `--lib` 79/79；backend harness PASS；dmsdp 182、hisight 145、live 差分 harness PASS；ARMv7 qemu `spawn-selftest` ok。
+
+Artifacts: armv7 hellocar 1,342,724 B sha256 `13f3720fdfca946e3291b4181a1216ba883cc9dd43e8c5e017c6686cee8d469d`；hicar-consumer 不变（669,268 B sha256 `824a7cfd…`）。包文件名 `hicar/er6-hellocar-m3-20261220e.tar.gz`。

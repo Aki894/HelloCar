@@ -20,6 +20,13 @@ pub mod backend;
 pub mod native;
 mod cli;
 
+/// ER6 head-unit panel size: the centre display is portrait 960x1280
+/// (HDMI-A-1). HiCar is told this size in `his_video_formats` so the phone
+/// renders portrait video at the native panel resolution, and touch
+/// coordinates are encoded in the same 960x1280 space.
+pub const SCREEN_WIDTH: u32 = 960;
+pub const SCREEN_HEIGHT: u32 = 1280;
+
 pub type Result<T> = std::result::Result<T, String>;
 pub fn run(args: &[String]) -> Result<()> { cli::run(args) }
 
