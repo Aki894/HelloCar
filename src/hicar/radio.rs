@@ -490,6 +490,16 @@ impl Radio{
         let p=self.c.adapter.clone();let powered=self.property("org.bluez",&p,"org.bluez.Adapter1","Powered")?;
         if powered.boolean()!=Some(true){return Err("Bluetooth adapter is powered off".into());}
         let address=self.property("org.bluez",&p,"org.bluez.Adapter1","Address")?.text().ok_or("missing adapter address")?.to_owned();mac(&address)?;
+        // ER6: bluetoothd starts with the stock adapter Alias ("BlueZ 5.66");
+        // the phone sees "HelloCar" as the remote name only after Alias is
+        // set. Apply it on every start (BlueZ does not persist it here).
+        let alias=self.property("org.bluez",&p,"org.bluez.Adapter1","Alias").ok().and_then(|v|v.text().map(str::to_owned));
+        if alias.as_deref()!=Some("HelloCar"){
+            match self.call("org.bluez",&p,PROPERTIES,"Set",vec![text("org.bluez.Adapter1"),text("Alias"),variant(text("HelloCar"))],Duration::from_secs(3)){
+                Ok(_)=>eprintln!("[radio] adapter Alias set to HelloCar"),
+                Err(e)=>eprintln!("[radio] adapter Alias set failed: {e}"),
+            }
+        }
         // Receive only BlueZ's property changes, not application bus traffic.
         self.call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","AddMatch",vec![text("type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties'")],Duration::from_secs(3))?;
         for name in ["org.bluez","org.freedesktop.NetworkManager"]{self.call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","AddMatch",vec![text(&format!("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}'"))],Duration::from_secs(3))?;}

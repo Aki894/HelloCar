@@ -212,3 +212,13 @@ v8 实车（14:24 `hellocar.log`）：PN 修复生效（`rsp cl=0xe0 k=15`），
 - 测试：hellocar `--lib` 78/78（含 op4 接受/拒绝/摘要断言）；backend harness PASS；ARMv7 qemu `spawn-selftest` ok。
 
 Artifacts: armv7 hellocar 1,338,628 B sha256 `b183a2bdf2d926311a1a47a7856da17c103512608e2da5628f431f9e2b091d1b`；hicar-consumer 不变（669,268 B sha256 `824a7cfd…`）。包文件名 `hicar/er6-hellocar-m3-20261220c.tar.gz`。
+
+## 2026-12-20 v10：启动流程固化 Adapter1.Alias=HelloCar
+
+v8/v9 实车验证中，bluetoothd 启动时适配器 Alias 为默认 `BlueZ 5.66`，DSH 在运行期手工 `busctl set-property … Adapter1 Alias s HelloCar` 后手机才看到 remote name HelloCar；重启后不会保留。本轮把该设置固化到启动流程：
+
+- `src/hicar/radio.rs prepare()`：读取 `org.bluez.Adapter1 Alias`，若不为 `HelloCar` 则调用 `org.freedesktop.DBus.Properties.Set(org.bluez.Adapter1, Alias, variant "HelloCar")`，成功打印 `[radio] adapter Alias set to HelloCar`，失败打印 `[radio] adapter Alias set failed: …` 并继续（不阻塞启动）。
+- `files/scripts/hellocar-session.sh`：在 `Powered` 检查之后、启动 hellocar 之前，如果 `Adapter1 Alias` 不是 `HelloCar`，用 `busctl --system set-property … Alias s HelloCar` 设置（best-effort，日志 `adapter alias set HelloCar (was …)` / `adapter alias set failed (continuing; radio will retry)`）；radio 侧仍会复查。
+- 测试：hellocar `--lib` 78/78；backend harness PASS；ARMv7 qemu `spawn-selftest` ok（3 worker）；{{SECRET_m3tbaivb}}（10/10，含 foreign tty/残留进程/恢复校验）。
+
+Artifacts: armv7 hellocar 1,338,628 B sha256 `3a305569c5904db3c67650dfafe3aefffd60502b147b30222a74433b1cd46e2c`；hicar-consumer 不变（669,268 B sha256 `824a7cfd…`）。包文件名 `hicar/er6-hellocar-m3-20261220d.tar.gz`。
