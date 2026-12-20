@@ -165,7 +165,7 @@ Artifacts: armv7 hellocar 1,273,092 B sha256 `ae203b3599129da8923a3b0774bb07ed9b
 
 ## 2026-12-20 频率回退（shim 验证后的下一版包）
 
-实车（车主同意下临时 iw shim）确认：P2P-GO 实际为 5735→`freq=5745`（wpa_supplicant 控制口），`iw dev p2p-wlan0-0 info` 无 channel 行。本轮在 `radio.rs hotspot()` 加入只读频率回退链（按序，仅当前值为空/不在 4900–5900 时尝试下一级）：
+实车（车主同意下临时 iw shim）确认：P2P-GO 实际 `freq=5745`（wpa_supplicant 控制口），`iw dev p2p-wlan0-0 info` 无 channel 行。本轮在 `radio.rs hotspot()` 加入只读频率回退链（按序，仅当前值为空/不在 4900–5900 时尝试下一级）：
 1. `iw dev <if> info` 的 `channel N (F MHz)`（原逻辑）；
 2. `iwconfig <if>` 的 `Frequency:5.745 GHz`/`5745 MHz`；
 3. `iw dev <if> link` 的 `freq: 5745`；
