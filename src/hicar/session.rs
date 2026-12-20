@@ -206,6 +206,14 @@ pub fn differential(v:&Value)->Result<Value>{
                         let reply=value!({"version":"A_0","discover_type":1,"oper_type":1,"data":details.to_string(),"usb_connection":false});
                         let reply_bytes=reply.to_string().len();
                         return Ok(value!({"reply":hex(reply.to_string().as_bytes()),"metadata":{"operation":1,"peer_id_bytes":peer.len(),"pin_required":true,"envelope_bytes":envelope_bytes,"reply_bytes":reply_bytes}}));}
+                    if operation==4 {
+                        // Post-authentication notification from HarmonyOS 14.2
+                        // (sent after HiChain reports success). No HiChain
+                        // payload and no reply envelope; keep the session, key
+                        // and authenticated resource state intact.
+                        let results=business.native.as_ref().map(|s|s.results().to_vec()).unwrap_or_default();
+                        return Ok(value!({"metadata":{"operation":4,"notification":true,"backend":"hichain","results":results,"key_ready":resource.authenticated,"envelope_bytes":envelope_bytes}}));
+                    }
                     let session=business.native.as_mut().ok_or("authentication before identity")?;
                     let inner_bytes=inner.to_string().len();
                     let native_started=std::time::Instant::now();

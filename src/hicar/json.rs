@@ -69,6 +69,15 @@ pub fn envelope_summary(v:&serde_json::Value)->serde_json::Value{
     if let Some(n)=v.get("oper_type").and_then(serde_json::Value::as_u64){out.insert("oper_type".into(),n.into());}
     if let Some(s)=v.get("version").and_then(serde_json::Value::as_str){out.insert("version_len".into(),(s.len() as u64).into());}
     if let Some(d)=v.get("discover_type"){out.insert("discover_type_is_number".into(),d.as_u64().is_some().into());}
+    if let Some(m)=v.as_object(){
+        let known=["version","discover_type","oper_type","data","usb_connection","synctime","trace_id"];
+        let known_present=m.keys().filter(|k|known.contains(&k.as_str())).count() as u64;
+        out.insert("key_count".into(),(m.len() as u64).into());
+        out.insert("other_keys".into(),((m.len() as u64).saturating_sub(known_present)).into());
+        out.insert("data_present".into(),m.contains_key("data").into());
+        out.insert("synctime_present".into(),m.contains_key("synctime").into());
+        out.insert("trace_id_len".into(),m.get("trace_id").and_then(serde_json::Value::as_str).map(|s|(s.len() as u64).into()).unwrap_or(serde_json::Value::Null));
+    }
     match v.get("data"){
         Some(serde_json::Value::String(s))=>{
             out.insert("data_len".into(),(s.len() as u64).into());
@@ -101,7 +110,21 @@ pub fn envelope(data:&[u8],identity_seen:bool)->Result<(u64,Value)> {
         || map.get("discover_type").is_some_and(|v|!v.as_u64().is_some_and(|n|n<=255))
         || map.get("usb_connection").is_some_and(|v|v!=&Value::Bool(false)) {return Err("unsupported auth envelope metadata".into());}
     let operation=map.get("oper_type").and_then(Value::as_u64).ok_or("invalid auth operation")?;
-    if !matches!(operation,1|3)||operation==3&&!identity_seen{return Err("invalid auth sequence".into());}
+    if !matches!(operation,1|3|4)||operation!=1&&!identity_seen{return Err("invalid auth sequence".into());}
+    if operation==4 {
+        // HarmonyOS 14.2 sends a post-authentication notification envelope
+        // (oper_type 4, no data field, ~63 bytes) once HiChain reports
+        // success. It carries no HiChain payload; accept it without tearing
+        // down the authenticated session. Optional string data must still be
+        // a JSON object.
+        let inner=match map.get("data"){
+            None|Some(Value::Null)=>Value::Object(Map::new()),
+            Some(Value::String(s)) if s.is_empty()=>Value::Object(Map::new()),
+            Some(Value::String(s))=>{let inner=parse(s.as_bytes())?;if !inner.is_object(){return Err("auth body must be object".into());}inner}
+            Some(_)=>return Err("auth data must be JSON text".into()),
+        };
+        return Ok((4,inner));
+    }
     let inner=parse(map.get("data").and_then(Value::as_str).ok_or("auth data must be JSON text")?.as_bytes())?;
     if !inner.is_object(){return Err("auth body must be object".into());}
     if operation==1 {
@@ -131,6 +154,19 @@ pub fn envelope(data:&[u8],identity_seen:bool)->Result<(u64,Value)> {
         assert!(envelope(&request(1,serde_json::json!({"deviceId":"peer","usb_connection":true})),false).is_err());
         let auth=request(3,serde_json::json!({"message":17}));
         assert!(envelope(&auth,false).is_err());assert_eq!(envelope(&auth,true).unwrap().0,3);
+        // HarmonyOS 14.2 op4 notification: no data field, accepted only after identity.
+        let note=serde_json::json!({"version":"14.2.0.400","oper_type":4,"synctime":0,"trace_id":""});
+        assert!(envelope(note.to_string().as_bytes(),false).is_err());
+        assert_eq!(envelope(note.to_string().as_bytes(),true).unwrap().0,4);
+        let with_data=serde_json::json!({"version":"14.2.0.400","oper_type":4,"data":"{}"});
+        assert_eq!(envelope(with_data.to_string().as_bytes(),true).unwrap().0,4);
+        let with_bad=serde_json::json!({"version":"14.2.0.400","oper_type":4,"data":"not json"});
+        assert!(envelope(with_bad.to_string().as_bytes(),true).is_err());
+        let unknown=serde_json::json!({"version":"14.2.0.400","oper_type":5});
+        assert!(envelope(unknown.to_string().as_bytes(),true).is_err());
+        let s=envelope_summary(&note);
+        assert_eq!(s["oper_type"],4);assert_eq!(s["key_count"],4);assert_eq!(s["other_keys"],0);
+        assert_eq!(s["data_present"],false);assert_eq!(s["synctime_present"],true);assert_eq!(s["trace_id_len"],0);
     }
     #[test]fn harmony_request_metadata_differs_from_accessory_response(){
         let request=serde_json::json!({"version":"14.2.0.400","oper_type":1,"synctime":0,"trace_id":"synthetic",

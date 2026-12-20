@@ -200,3 +200,15 @@ v7 实车：BT JustWorks 临时配对成功；失败在 HiChain BIND（手机发
 - 测试：hicar-rfcomm 45/45（新增 TS710 回退、credit 补发/追踪不泄露 payload、PN 响应 cl=0xE0 断言）；hellocar lib 78/78；backend harness PASS；ARMv7 qemu `spawn-selftest` ok（3 worker）。
 
 Artifacts: armv7 hellocar 1,334,532 B sha256 `195336d6385679125f3ece0beda63ad5b017ad54527211e6c91fd6a4612cd82f`；hicar-consumer 不变（669,268 B sha256 `824a7cfd…`）。包文件名 `hicar/er6-hellocar-m3-20261220b.tar.gz`。
+
+## 2026-12-20 v9：接受 HiChain 认证后的 oper_type=4 通知信封（不再断开认证会话）
+
+v8 实车（14:24 `hellocar.log`）：PN 修复生效（`rsp cl=0xe0 k=15`），HiChain 3 轮全部成功（message 1→2→3，`native_code=0`，`results=[2,3,0]`，`authenticated=true`；message 1 的 403 B 请求、车机 1061 B 回包靠 credit 补充分 10 帧发完，v7 逻辑会在约 840 B 卡死）。随后手机发来 63 B 的 `{"oper_type":4,"version_len":10}`（无 `data` 字段）通知信封；旧 `json::envelope` 只允许 1/3，报 `invalid auth sequence` → `auth_parse_stopped auth_envelope` → `auth_stream_closed failed=true`，后端按失败撤销认证并停止投影，Nearby 通道随后 `authentication_timeout`。
+
+- `json::envelope`（`src/hicar/json.rs`）：在 identity 已见的前提下接受 `oper_type==4`；允许无 `data`/null/空串（可选 string data 仍须是 JSON 对象）；其余未知 oper_type 仍拒绝；identity 前仍拒绝。
+- `session.rs` worker `auth`：op4 返回 ok（metadata `operation:4, notification:true, backend:hichain, results, key_ready`），不调用 native、不回 envelope、不重置 `business.native`/`resource`/认证状态。
+- `backend.rs`：`authentication_progress` 允许 operation 4；`key_ready` 但 op4 不重新导入 key（无 key 字段）；`auth_step` 照常打印 operation 4/results/key_ready。
+- `json::envelope_summary`：增加 `key_count/other_keys/data_present/synctime_present/trace_id_len`（仍无数值文本），便于确认 op4 字段结构。
+- 测试：hellocar `--lib` 78/78（含 op4 接受/拒绝/摘要断言）；backend harness PASS；ARMv7 qemu `spawn-selftest` ok。
+
+Artifacts: armv7 hellocar 1,338,628 B sha256 `b183a2bdf2d926311a1a47a7856da17c103512608e2da5628f431f9e2b091d1b`；hicar-consumer 不变（669,268 B sha256 `824a7cfd…`）。包文件名 `hicar/er6-hellocar-m3-20261220c.tar.gz`。

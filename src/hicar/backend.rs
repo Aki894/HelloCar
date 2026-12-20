@@ -72,7 +72,7 @@ fn auth_step(epoch:u64,result:&Value)->Value{
 }
 fn authentication_progress(epoch:u64,metadata:&Value)->Value{
     let mut progress=json!({"event":"authentication_progress","session_epoch":epoch,"authenticated":metadata["key_ready"]==true});
-    if let Some(operation)=metadata["operation"].as_u64().filter(|n|matches!(*n,1|3)){progress["operation"]=operation.into();}
+    if let Some(operation)=metadata["operation"].as_u64().filter(|n|matches!(*n,1|3|4)){progress["operation"]=operation.into();}
     if let Some(message)=metadata["message"].as_u64().filter(|n|matches!(*n,1|2|3|17|18|32769|32770|32771|32785|32786)){progress["message"]=message.into();}
     if let Some(code)=metadata["native_code"].as_i64().filter(|n|i32::try_from(*n).is_ok()){progress["native_code"]=code.into();}
     progress
@@ -465,7 +465,9 @@ impl Owner{
         emit(auth_step(c.epoch,&result));
         println!("{}",authentication_progress(c.epoch,&result["metadata"]));
         if let Some(reply)=result["reply"].as_str(){c.enqueue(unhex(reply)?)?;}
-        if result["metadata"]["key_ready"]==true{let decoded=unhex(text(&result,"key")?)?;if !matches!(decoded.len(),16|32){return Err("invalid authenticated key size".into());}wipe(&mut self.key);self.key=decoded;self.authenticated=true;}
+        // op4 is a post-authentication notification: key_ready reflects the
+        // existing HiChain session but no key is re-exported.
+        if result["metadata"]["key_ready"]==true&&result["metadata"]["operation"].as_u64()!=Some(4){let decoded=unhex(text(&result,"key")?)?;if !matches!(decoded.len(),16|32){return Err("invalid authenticated key size".into());}wipe(&mut self.key);self.key=decoded;self.authenticated=true;}
         wipe_field(&mut result,"key");
     }Ok(())}
     fn receive_control(&mut self,c:&mut Channel,bytes:&[u8])->Result<()>{let result=self.worker.call(&json!({"op":"dmsdp-receive","session":c.token,"data":hex(bytes),"now_us":now_us(),"capture":false}))?;
