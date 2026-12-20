@@ -137,6 +137,22 @@ fn business_dial_outcome(ready:bool,projection_active:bool,slots:&BTreeSet<(Stri
 /// no other channel slot exists (a late dial result must not attach to a phone
 /// that connected meanwhile) and the selection still covers the peer.
 fn control_reconnect_allowed(projection_active:bool,slots_empty:bool,selection_allows:bool)->bool{!projection_active&&slots_empty&&selection_allows}
+/// Map a `prepare()` failure to (stage, reason) tokens so the owner (and the
+/// session script log) sees the root cause instead of a bare IPC EOF.
+fn prepare_failure(error:&str)->(&'static str,&'static str){
+    match error{
+        "hotspot frequency unavailable or not 5 GHz"=>("network_ready","hotspot_frequency_unavailable"),
+        "hotspot ssid unavailable"=>("network_ready","hotspot_ssid_unavailable"),
+        "hotspot ipv4 unavailable"=>("network_ready","hotspot_ipv4_unavailable"),
+        "invalid hotspot client address"|"hotspot client address outside owner subnet"=>("network_ready","hotspot_client_ip_invalid"),
+        "HELLOCAR_AP_PASSWORD required for the vendor hotspot"=>("network_ready","ap_password_missing"),
+        "active SSH uses the wireless interface"=>("network_ready","ssh_on_wireless_interface"),
+        "cannot inspect management connections"=>("network_ready","ssh_check_failed"),
+        "wireless interface required"=>("network_ready","wireless_interface_missing"),
+        e if e.starts_with("interface ")&&e.ends_with("is not an AP/P2P-GO hotspot")=>("network_ready","hotspot_interface_invalid"),
+        _=>("bluetooth_ready","adapter_or_bus_unavailable"),
+    }
+}
 fn reconnect_failure(error:&str)->&'static str{match error{
     "SDP discovery timed out"=>"sdp_timeout","SDP discovery failed"=>"sdp_failed",
     "SDP must contain one FE35 RFCOMM service"=>"sdp_service","SDP output failed"=>"sdp_output",
@@ -591,7 +607,17 @@ pub fn run(fd:i32)->Result<()>{
     let state=State{selection:Selection::new(&c)?,payload:beacon(&c.model,c.sequence)?,power:c.tx_power,instance:0,stopped:false,closing:false,slots:BTreeSet::new(),origin:Instant::now(),wake_peer:c.peer.as_ref().or(c.reconnect_peer.as_ref()).map(|p|format!("{}/dev_{}",c.adapter,p.to_ascii_uppercase().replace(':',"_")))};
     let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,advertisement:false,restore_connectable:false,restore_bondable:false,activated:false,le_adv:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,listeners:None,business_connect:None,sdp_query:None,control_connect:None};
     let result=(||{
-        let address=radio.prepare()?;radio.ipc.send(&json!({"id":config.get("id"),"ok":true,"ready":true,"address":address,"offer":radio.offer}),None)?;
+        let address=match radio.prepare(){
+            Ok(address)=>address,
+            Err(e)=>{
+                let (stage,reason)=prepare_failure(&e);
+                radio.stage_fail(stage,reason);
+                let msg=format!("stage:{stage}:{reason}");
+                let _=radio.ipc.send(&json!({"id":config.get("id"),"ok":false,"error":msg}),None);
+                return Err(msg);
+            }
+        };
+        radio.ipc.send(&json!({"id":config.get("id"),"ok":true,"ready":true,"address":address,"offer":radio.offer}),None)?;
         loop{
             if let Some(v)=radio.ipc.receive()?{let op=v["op"].as_str().ok_or("missing radio operation")?;
                 let reply:Result<Value>=match op{
@@ -722,5 +748,13 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
         assert!(!control_reconnect_allowed(false,false,true));
         assert!(!control_reconnect_allowed(false,true,false));
         assert!(control_reconnect_allowed(false,true,true));
+    }
+    #[test]fn prepare_failure_maps_hotspot_errors_to_network_stage(){
+        assert_eq!(prepare_failure("hotspot frequency unavailable or not 5 GHz"),("network_ready","hotspot_frequency_unavailable"));
+        assert_eq!(prepare_failure("hotspot ssid unavailable"),("network_ready","hotspot_ssid_unavailable"));
+        assert_eq!(prepare_failure("HELLOCAR_AP_PASSWORD required for the vendor hotspot"),("network_ready","ap_password_missing"));
+        assert_eq!(prepare_failure("invalid hotspot client address"),("network_ready","hotspot_client_ip_invalid"));
+        assert_eq!(prepare_failure("interface p2p-wlan0-0 is not an AP/P2P-GO hotspot"),("network_ready","hotspot_interface_invalid"));
+        assert_eq!(prepare_failure("cannot connect system D-Bus"),("bluetooth_ready","adapter_or_bus_unavailable"));
     }
 }

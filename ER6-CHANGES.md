@@ -150,3 +150,15 @@ Unit tests: hicar-rfcomm 43/43, hellocar lib 74/74, hicar-consumer 11/11.
 | P1-4 recording | one Recorder per process (budgets persist across receiver reconnects); existing file sizes count toward the byte cap; pre-write remaining-budget check (a record that would exceed the cap is not written); unknown disk state stops recording (`disk_unknown`); install.sh migrates the exact legacy sample line `CONSUMER_ARGS="--record /data/hellocar/records"` to empty (custom explicit args kept); verified |
 | P1-5 video recovery | consumer never answers a kind 6 fence with another keyframe request (fence sets keyframe_requested=true); keyframe requests sent at most once per recovery cycle (cleared on accepted IDR); `return_to_car` locks video + input forwarding (touch release sent, IDRs ignored, pipeline not restarted) until an explicit resume (kind 6 fence or Source active=true); Source inactive locks, active requests one keyframe; pipeline stdin is non-blocking with bounded pending buffer (Blocked -> restart + one keyframe request); `stop_video` resets consumer_display |
 | P2 docs | README/package/task/progress/report synced for this round |
+
+## 2026-12-20 第四版实车结果后的电脑端修复（3/4/5）
+
+第四版 M3 实车在 `network_ready` 失败（`iw dev p2p-wlan0-0 info` 无 channel/frequency 行 → `hotspot frequency unavailable or not 5 GHz`）；恢复时首次自动校验因 tty 持有者时序 rc=2。本轮修复：
+
+| 项 | 改动 |
+|---|---|
+| 恢复时序（脚本） | `restore_all`：`bt.service` active 后轮询等待工厂进程打开 `/dev/ttyS2`（默认 30 步 × 0.5 s = 15 s，`HELLOCAR_TTY_WAIT_STEPS` 可调），超时才判失败；成功日志加 `tty_wait_steps=N`；失败日志加 `tty_wait_steps=N`。假进程测试新增延迟开 tty 容忍与超时仍失败两场景（10/10 通过） |
+| 错误回传（radio/backend/脚本） | `radio.rs` 新增 `prepare_failure()` 映射：`prepare()` 失败时发 `stage:<stage>:<reason>`（hotspot 频率缺失→`network_ready:hotspot_frequency_unavailable`，ssid/ipv4/client_ip/ap_password/interface/ssh 等各有 token，其余→`bluetooth_ready:adapter_or_bus_unavailable`），通过 IPC 回 `{"ok":false,"error":"stage:…"}` 并发送 stage ok:false 事件；`backend::Owner::start` 在 prepare 失败后也 `emit_stages()`；脚本 `START_FAILED` 优先取含 `"detail":"stage:` 的 hicar_error 行（根因而非 `private radio closed`）。单测 `prepare_failure_maps_hotspot_errors_to_network_stage` |
+| 文档（5） | BT_MAC 取法更正（本车 `.ddb` 偏移 608 / BtDeviceDatabase 偏移 216 均不匹配 saic_addr.txt；以 `saic_addr.txt` 与 `Adapter.*.ddb` 文件名交叉核对为准）；`tar xzf` 实测需 fallback `gunzip -c | tar xf -`；runbook/TASK 同步 |
+
+Artifacts: armv7 hellocar 1,273,092 B sha256 `ae203b3599129da8923a3b0774bb07ed9b3787474b17b7c20363f65460ffa864`；hicar-consumer 不变（669,268 B sha256 `824a7cfdbacbd3ea0cd1c383d8ac3c00d5b8843e270d1fef47a76db61ae6711b`）。测试：hellocar lib 75/75、session 脚本假进程 10/10、ARM spawn-selftest ok、上游 backend harness PASS。

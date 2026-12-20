@@ -332,9 +332,11 @@ impl Owner{
         // Validate every inherited mock endpoint before opening any real worker.
         if config.test{for (i,fd)in config.fds.iter().enumerate(){if let Some(fd)=fd{validate_fd(*fd,if i==0{libc::SOCK_SEQPACKET}else{libc::SOCK_STREAM})?;}}}
         let mut radio=Radio::new(config.fds[0])?;
-        let prepared=radio.call(json!({"model":config.model,"sequence":config.sequence,"peer":config.peer,"reconnect_peer":config.reconnect_peer,"exclude_peers":config.excluded,
+        let prepared_result=radio.call(json!({"model":config.model,"sequence":config.sequence,"peer":config.peer,"reconnect_peer":config.reconnect_peer,"exclude_peers":config.excluded,
             "pair_seconds":if config.pair{config.pair_seconds}else{0},"channel":config.channel,"tx_power":config.power,"interface":config.interface,
-            "adapter":config.adapter,"network":true,"manage_controller":true,"managed_handoff":config.managed_handoff}),Duration::from_secs(25))?;
+            "adapter":config.adapter,"network":true,"manage_controller":true,"managed_handoff":config.managed_handoff}),Duration::from_secs(25));
+        radio.emit_stages();
+        let prepared=prepared_result?;
         let address=mac(text(&prepared,"address")?)?;let offer=prepared["offer"].clone();
         let local=text(&offer,"owner_ip")?.parse::<Ipv4Addr>().map_err(|_|"invalid offered local address")?;let peer_ip=text(&offer,"client_ip")?.parse::<Ipv4Addr>().map_err(|_|"invalid offered peer address")?;
         let base=num(&offer,"port")?.try_into().map_err(|_|"invalid offered TCP port")?;
