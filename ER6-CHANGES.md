@@ -162,3 +162,16 @@ Unit tests: hicar-rfcomm 43/43, hellocar lib 74/74, hicar-consumer 11/11.
 | 文档（5） | BT_MAC 取法更正（本车 `.ddb` 偏移 608 / BtDeviceDatabase 偏移 216 均不匹配 saic_addr.txt；以 `saic_addr.txt` 与 `Adapter.*.ddb` 文件名交叉核对为准）；`tar xzf` 实测需 fallback `gunzip -c | tar xf -`；runbook/TASK 同步 |
 
 Artifacts: armv7 hellocar 1,273,092 B sha256 `ae203b3599129da8923a3b0774bb07ed9b3787474b17b7c20363f65460ffa864`；hicar-consumer 不变（669,268 B sha256 `824a7cfdbacbd3ea0cd1c383d8ac3c00d5b8843e270d1fef47a76db61ae6711b`）。测试：hellocar lib 75/75、session 脚本假进程 10/10、ARM spawn-selftest ok、上游 backend harness PASS。
+
+## 2026-12-20 频率回退（shim 验证后的下一版包）
+
+实车（车主同意下临时 iw shim）确认：P2P-GO 实际为 5735→`freq=5745`（wpa_supplicant 控制口），`iw dev p2p-wlan0-0 info` 无 channel 行。本轮在 `radio.rs hotspot()` 加入只读频率回退链（按序，仅当前值为空/不在 4900–5900 时尝试下一级）：
+1. `iw dev <if> info` 的 `channel N (F MHz)`（原逻辑）；
+2. `iwconfig <if>` 的 `Frequency:5.745 GHz`/`5745 MHz`；
+3. `iw dev <if> link` 的 `freq: 5745`；
+4. `wpa_supplicant` 控制口 `STATUS` 的 `freq=5745`（AF_UNIX SOCK_DGRAM，默认 `/keyinfo/misc/wifi/wpa_ctrl`，可用 `HELLOCAR_WPA_CTRL` 覆盖；跳过 `<…` 主动事件；并在 iw 无 ssid 时用 `ssid=` 兜底）；
+5. 环境变量 `HELLOCAR_AP_FREQ`（MHz）或 `HELLOCAR_AP_CHANNEL`（5 GHz 信道表）；
+6. 最后回退信道 149 = 5745 MHz（与作者公开脚本 ER6_AP_CHANNEL 默认 149 一致）。
+取得频率后打印 `[radio] hotspot frequency <MHz> (source=<iw-info|iwconfig|iw-link|wpa-status|env-freq|env-channel|default-149>)`；失败仍报原错误（`prepare_failure` → `network_ready:hotspot_frequency_unavailable`）。单测新增 `hotspot_frequency_fallback_parsers`（各解析器 + 信道表）与 `wpa_ctrl_status_talks_dgram_protocol`（本地 UnixDatagram 模拟 STATUS 请求/主动事件/回复）。
+
+Artifacts: armv7 hellocar 1,305,860 B sha256 `b8ea5272fe5c8a2e311ad7924dd1c1cad672fe6204590a67948587b8fac88ec0`；hicar-consumer 不变；tests hellocar lib 77/77、backend harness PASS、ARM spawn-selftest ok。

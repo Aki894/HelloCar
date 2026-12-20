@@ -80,6 +80,76 @@ fn client_ip_for(owner:&str,configured:Option<&str>)->Result<String>{
     if client_ip==owner_ip||client_ip.octets()[..3]!=owner_ip.octets()[..3]||client_ip.octets()[3]==0||client_ip.octets()[3]==255{return Err("hotspot client address outside owner subnet".into());}
     Ok(client_ip.to_string())
 }
+/// Parse "channel <ch> (<freq MHz>), width: ..." (the part after "channel ").
+fn parse_iw_channel(v:&str)->Option<u32>{
+    let open=v.find('(')?;let tail=&v[open+1..];let close=tail.find(')')?;tail[..close].split_whitespace().next()?.parse::<u32>().ok()
+}
+/// Parse wireless-tools \`iwconfig\` "Frequency:5.745 GHz" / "Frequency:5745 MHz".
+fn parse_iwconfig_freq(text:&str)->Option<u32>{
+    for line in text.lines(){
+        let Some(pos)=line.find("Frequency:")else{continue};
+        let rest=line[pos+10..].trim_start();let mut it=rest.split_whitespace();let val=it.next()?;let unit=it.next().unwrap_or("");
+        let (num,unit)=if unit.is_empty(){
+            if let Some(v)=val.strip_suffix("GHz"){(v,"GHz")}else if let Some(v)=val.strip_suffix("MHz"){(v,"MHz")}else{(val,"")}
+        }else{(val,unit)};
+        if unit.starts_with("GHz"){if let Ok(f)=num.parse::<f64>(){let mhz=(f*1000.0).round() as u32;if mhz>0{return Some(mhz);}}}
+        else if unit.starts_with("MHz"){if let Ok(f)=num.parse::<u32>(){if f>0{return Some(f);}}}
+    }
+    None
+}
+/// Parse \`iw dev <if> link\` "freq: 5745".
+fn parse_iw_link_freq(text:&str)->Option<u32>{
+    for line in text.lines(){
+        let Some(pos)=line.find("freq:")else{continue};
+        let tok=line[pos+5..].trim_start().split_whitespace().next()?;
+        if let Ok(f)=tok.parse::<u32>(){if f>0{return Some(f);}}
+    }
+    None
+}
+/// Parse \`wpa_supplicant\` control-interface STATUS reply (lines freq=<MHz>, ssid=<name>).
+fn parse_wpa_status(text:&str)->(Option<u32>,Option<String>){
+    let mut freq=None;let mut ssid=None;
+    for line in text.lines(){
+        let line=line.trim();
+        if let Some(v)=line.strip_prefix("freq="){if let Ok(f)=v.trim().parse::<u32>(){if f>0{freq=Some(f);}}}
+        else if let Some(v)=line.strip_prefix("ssid="){let s=v.trim();if !s.is_empty(){ssid=Some(s.to_string());}}
+    }
+    (freq,ssid)
+}
+/// 5 GHz channel -> centre frequency (MHz).
+fn channel_to_freq(ch:u32)->Option<u32>{
+    Some(match ch{36=>5180,40=>5200,44=>5220,48=>5240,52=>5260,56=>5280,60=>5300,64=>5320,100=>5500,104=>5520,108=>5540,112=>5560,116=>5580,120=>5600,124=>5620,128=>5640,132=>5660,136=>5680,140=>5700,149=>5745,153=>5765,157=>5785,161=>5805,165=>5825,_=>return None})
+}
+/// One-shot wpa_supplicant control-interface request over an AF_UNIX SOCK_DGRAM socket
+/// (Android/vendor wpa_ctrl protocol: bind a local path, connect to the ctrl socket,
+/// send the raw command "STATUS", read the reply; skip unsolicited '<...' messages).
+#[cfg(unix)]
+fn wpa_ctrl_status(ctrl_path:&str)->Option<String>{
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::atomic::{AtomicU32,Ordering};
+    use std::time::Duration;
+    static SEQ:AtomicU32=AtomicU32::new(0);
+    let n=SEQ.fetch_add(1,Ordering::Relaxed);
+    let local=std::env::temp_dir().join(format!("hellocar-wpa-{}-{}",std::process::id(),n));
+    let _=std::fs::remove_file(&local);
+    let sock=UnixDatagram::bind(&local).ok()?;
+    let res=(||->Option<String>{
+        sock.set_read_timeout(Some(Duration::from_millis(800))).ok()?;
+        sock.set_write_timeout(Some(Duration::from_millis(800))).ok()?;
+        sock.connect(ctrl_path).ok()?;
+        sock.send(b"STATUS").ok()?;
+        let mut buf=vec![0u8;8192];
+        for _ in 0..4{
+            let n=sock.recv(&mut buf).ok()?;
+            if n==0{continue;}
+            if buf[0]==b'<'{continue;}
+            return Some(String::from_utf8_lossy(&buf[..n]).into_owned());
+        }
+        None
+    })();
+    let _=std::fs::remove_file(&local);
+    res
+}
 struct Selection{prefix:String,selected:Option<String>,excluded:BTreeSet<String>,deadline:Option<u64>,ble_active:bool,ble_candidate:Option<String>}
 impl Selection{
     fn new(c:&Config)->Result<Self>{Ok(Self{prefix:format!("{}/dev_",c.adapter),selected:c.peer.as_ref().map(|p|mac(p).map(|p|format!("{}/dev_{}",c.adapter,p.replace(':',"_")))).transpose()?,excluded:c.exclude_peers.iter().map(|p|mac(p)).collect::<Result<_>>()?,deadline:None,ble_active:false,ble_candidate:None})}
@@ -435,13 +505,39 @@ impl Radio{
         for line in text.lines(){let line=line.trim();
             if let Some(v)=line.strip_prefix("ssid "){ssid=v.trim().to_string();}
             else if let Some(v)=line.strip_prefix("type "){iftype=v.trim().to_string();}
-            else if let Some(v)=line.strip_prefix("channel "){
-                if let Some(open)=v.find('('){if let Some(close)=v[open..].find(' '){if let Ok(n)=v[open+1..open+close].parse::<u32>(){freq=n;}}}
-            }
+            else if let Some(v)=line.strip_prefix("channel "){if let Some(n)=parse_iw_channel(v){freq=n;}}
         }
         if iftype!="P2P-GO"&&iftype!="AP"{return Err(format!("interface {interface} is not an AP/P2P-GO hotspot"));}
+        // 2026-12-20 on-car finding: the vendor \`iw dev <if> info\` has no channel line for the
+        // P2P-GO interface (wpa_supplicant owns it). Fall back through other read-only sources
+        // before failing: iwconfig, iw link, wpa_supplicant STATUS over its DGRAM control
+        // socket, explicit env overrides, then the 5 GHz default channel 149 (5745 MHz, the
+        // same last-resort the author's bridge uses) with a log line naming the source.
+        let mut freq_source="iw-info";
+        if !(4900..=5900).contains(&freq){
+            if let Ok(out)=command("iwconfig",&[&interface]){if let Some(f)=parse_iwconfig_freq(&String::from_utf8_lossy(&out)){freq=f;freq_source="iwconfig";}}
+        }
+        if !(4900..=5900).contains(&freq){
+            if let Ok(out)=command("iw",&["dev",&interface,"link"]){if let Some(f)=parse_iw_link_freq(&String::from_utf8_lossy(&out)){freq=f;freq_source="iw-link";}}
+        }
+        if !(4900..=5900).contains(&freq)||ssid.is_empty(){
+            let ctrl=std::env::var("HELLOCAR_WPA_CTRL").unwrap_or_else(|_|"/keyinfo/misc/wifi/wpa_ctrl".into());
+            let status=wpa_ctrl_status(&ctrl).unwrap_or_default();
+            let (f,s)=parse_wpa_status(&status);
+            if !(4900..=5900).contains(&freq){if let Some(f)=f{freq=f;freq_source="wpa-status";}}
+            if ssid.is_empty(){if let Some(s)=s{ssid=s;}}
+        }
+        if !(4900..=5900).contains(&freq){
+            if let Some(f)=std::env::var("HELLOCAR_AP_FREQ").ok().and_then(|v|v.trim().parse::<u32>().ok()){if (4900..=5900).contains(&f){freq=f;freq_source="env-freq";}}
+        }
+        if !(4900..=5900).contains(&freq){
+            let env_ch=std::env::var("HELLOCAR_AP_CHANNEL").ok().and_then(|v|v.trim().parse::<u32>().ok());
+            let ch=env_ch.unwrap_or(149);
+            if let Some(f)=channel_to_freq(ch){if (4900..=5900).contains(&f){freq=f;freq_source=if env_ch.is_some(){"env-channel"}else{"default-149"};}}
+        }
         if ssid.is_empty(){return Err("hotspot ssid unavailable".into());}
         if !(4900..=5900).contains(&freq){return Err("hotspot frequency unavailable or not 5 GHz".into());}
+        eprintln!("[radio] hotspot frequency {freq} MHz (source={freq_source})");
         let bssid=std::fs::read_to_string(Path::new("/sys/class/net").join(&interface).join("address")).map_err(|_|"cannot read hotspot address")?;let bssid=mac(bssid.trim())?;
         let mut owner=None;
         if let Some(links)=addresses.as_ref().and_then(Value::as_array){
@@ -756,5 +852,48 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
         assert_eq!(prepare_failure("invalid hotspot client address"),("network_ready","hotspot_client_ip_invalid"));
         assert_eq!(prepare_failure("interface p2p-wlan0-0 is not an AP/P2P-GO hotspot"),("network_ready","hotspot_interface_invalid"));
         assert_eq!(prepare_failure("cannot connect system D-Bus"),("bluetooth_ready","adapter_or_bus_unavailable"));
+    }
+    #[test]fn hotspot_frequency_fallback_parsers(){
+        assert_eq!(parse_iw_channel("149 (5745 MHz), width: 20 MHz, center1: 5745 MHz"),Some(5745));
+        assert_eq!(parse_iw_channel("6 (2437 MHz), width: 20 MHz"),Some(2437));
+        assert_eq!(parse_iw_channel("no parens"),None);
+        assert_eq!(parse_iwconfig_freq("p2p-wlan0-0  IEEE 802.11  ESSID:\"x\"\n          Mode:Master  Frequency:5.745 GHz  Access Point: Not-Associated"),Some(5745));
+        assert_eq!(parse_iwconfig_freq("Frequency:5745 MHz"),Some(5745));
+        assert_eq!(parse_iwconfig_freq("Frequency:2.437 GHz"),Some(2437));
+        assert_eq!(parse_iwconfig_freq("no frequency"),None);
+        assert_eq!(parse_iw_link_freq("Connected to AA:BB:CC:DD:EE:FF\n\tfreq: 5745"),Some(5745));
+        assert_eq!(parse_iw_link_freq("Not connected."),None);
+        let (f,s)=parse_wpa_status("wpa_state=COMPLETED\nmode=P2P GO\nssid=ER6Hotspot\nfreq=5745\nkey_mgmt=WPA2-PSK\n");
+        assert_eq!((f,s.as_deref()),(Some(5745),Some("ER6Hotspot")));
+        assert_eq!(parse_wpa_status("wpa_state=DISCONNECTED\n"),(None,None));
+        assert_eq!(channel_to_freq(149),Some(5745));
+        assert_eq!(channel_to_freq(36),Some(5180));
+        assert_eq!(channel_to_freq(165),Some(5825));
+        assert_eq!(channel_to_freq(6),None);
+    }
+    #[cfg(unix)]
+    #[test]fn wpa_ctrl_status_talks_dgram_protocol(){
+        use std::os::unix::net::UnixDatagram;
+        let dir=std::env::temp_dir().join(format!("hellocar-wpa-test-{}",std::process::id()));
+        let _=std::fs::create_dir_all(&dir);
+        let srv_path=dir.join("wpa_ctrl");
+        let _=std::fs::remove_file(&srv_path);
+        let srv=UnixDatagram::bind(&srv_path).unwrap();
+        srv.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let reply="wpa_state=COMPLETED\nmode=P2P GO\nssid=ER6Hotspot\nfreq=5745\nkey_mgmt=WPA2-PSK\n";
+        let handle=std::thread::spawn(move ||{
+            let mut buf=[0u8;128];
+            let (n,from)=srv.recv_from(&mut buf).expect("request");
+            assert_eq!(&buf[..n],b"STATUS");
+            let path=from.as_pathname().expect("client path").to_path_buf();
+            // first an unsolicited event (must be skipped by the client), then the reply
+            let _=srv.send_to(b"<3>CTRL-EVENT-SCAN-STARTED", &path);
+            let _=srv.send_to(reply.as_bytes(), &path);
+        });
+        let status=wpa_ctrl_status(srv_path.to_str().unwrap()).expect("status reply");
+        handle.join().unwrap();
+        let (f,s)=parse_wpa_status(&status);
+        assert_eq!((f,s.as_deref()),(Some(5745),Some("ER6Hotspot")));
+        let _=std::fs::remove_dir_all(&dir);
     }
 }
