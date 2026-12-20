@@ -122,12 +122,17 @@ fn channel_to_freq(ch:u32)->Option<u32>{
 }
 /// One-shot wpa_supplicant control-interface request over an AF_UNIX SOCK_DGRAM socket
 /// (Android/vendor wpa_ctrl protocol: bind a local path, connect to the ctrl socket,
-/// send the raw command "STATUS", read the reply; skip unsolicited '<...' messages).
+/// send `IFNAME=<interface> STATUS`, read the reply; skip unsolicited '<...' messages).
 #[cfg(unix)]
-fn wpa_ctrl_status(ctrl_path:&str)->Option<String>{
+fn wpa_ctrl_status(ctrl_path:&str,interface:&str)->Option<String>{
     use std::os::unix::net::UnixDatagram;
     use std::sync::atomic::{AtomicU32,Ordering};
     use std::time::Duration;
+    // The vendor wpa_supplicant control socket returns only the interface list for a
+    // bare STATUS; the per-interface status (freq=, ssid=) needs the IFNAME prefix
+    // (confirmed on car 2026-12-20: `IFNAME=p2p-wlan0-0 STATUS` -> freq=5745).
+    if interface.is_empty()||interface.len()>15||!interface.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b)){return None;}
+    let command=format!("IFNAME={interface} STATUS");
     static SEQ:AtomicU32=AtomicU32::new(0);
     let n=SEQ.fetch_add(1,Ordering::Relaxed);
     let local=std::env::temp_dir().join(format!("hellocar-wpa-{}-{}",std::process::id(),n));
@@ -137,7 +142,7 @@ fn wpa_ctrl_status(ctrl_path:&str)->Option<String>{
         sock.set_read_timeout(Some(Duration::from_millis(800))).ok()?;
         sock.set_write_timeout(Some(Duration::from_millis(800))).ok()?;
         sock.connect(ctrl_path).ok()?;
-        sock.send(b"STATUS").ok()?;
+        sock.send(command.as_bytes()).ok()?;
         let mut buf=vec![0u8;8192];
         for _ in 0..4{
             let n=sock.recv(&mut buf).ok()?;
@@ -522,7 +527,7 @@ impl Radio{
         }
         if !(4900..=5900).contains(&freq)||ssid.is_empty(){
             let ctrl=std::env::var("HELLOCAR_WPA_CTRL").unwrap_or_else(|_|"/keyinfo/misc/wifi/wpa_ctrl".into());
-            let status=wpa_ctrl_status(&ctrl).unwrap_or_default();
+            let status=wpa_ctrl_status(&ctrl,&interface).unwrap_or_default();
             let (f,s)=parse_wpa_status(&status);
             if !(4900..=5900).contains(&freq){if let Some(f)=f{freq=f;freq_source="wpa-status";}}
             if ssid.is_empty(){if let Some(s)=s{ssid=s;}}
@@ -884,13 +889,16 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
         let handle=std::thread::spawn(move ||{
             let mut buf=[0u8;128];
             let (n,from)=srv.recv_from(&mut buf).expect("request");
-            assert_eq!(&buf[..n],b"STATUS");
+            assert_eq!(&buf[..n],b"IFNAME=p2p-wlan0-0 STATUS");
             let path=from.as_pathname().expect("client path").to_path_buf();
             // first an unsolicited event (must be skipped by the client), then the reply
             let _=srv.send_to(b"<3>CTRL-EVENT-SCAN-STARTED", &path);
             let _=srv.send_to(reply.as_bytes(), &path);
         });
-        let status=wpa_ctrl_status(srv_path.to_str().unwrap()).expect("status reply");
+        let status=wpa_ctrl_status(srv_path.to_str().unwrap(),"p2p-wlan0-0").expect("status reply");
+        // Invalid interface names are rejected before touching the socket.
+        assert!(wpa_ctrl_status(srv_path.to_str().unwrap(),"bad iface").is_none());
+        assert!(wpa_ctrl_status(srv_path.to_str().unwrap(),"").is_none());
         handle.join().unwrap();
         let (f,s)=parse_wpa_status(&status);
         assert_eq!((f,s.as_deref()),(Some(5745),Some("ER6Hotspot")));

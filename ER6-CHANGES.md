@@ -175,3 +175,12 @@ Artifacts: armv7 hellocar 1,273,092 B sha256 `ae203b3599129da8923a3b0774bb07ed9b
 取得频率后打印 `[radio] hotspot frequency <MHz> (source=<iw-info|iwconfig|iw-link|wpa-status|env-freq|env-channel|default-149>)`；失败仍报原错误（`prepare_failure` → `network_ready:hotspot_frequency_unavailable`）。单测新增 `hotspot_frequency_fallback_parsers`（各解析器 + 信道表）与 `wpa_ctrl_status_talks_dgram_protocol`（本地 UnixDatagram 模拟 STATUS 请求/主动事件/回复）。
 
 Artifacts: armv7 hellocar 1,305,860 B sha256 `b8ea5272fe5c8a2e311ad7924dd1c1cad672fe6204590a67948587b8fac88ec0`；hicar-consumer 不变；tests hellocar lib 77/77、backend harness PASS、ARM spawn-selftest ok。
+
+## 2026-12-20 v7：wpa_ctrl 命令修正为 IFNAME=<interface> STATUS
+
+DSH v6 预检（issue #1 第 9 条评论）实测：本车 `/keyinfo/misc/wifi/wpa_ctrl` 对裸 `STATUS` 只返回接口列表（无 freq/ssid）；`IFNAME=p2p-wlan0-0 STATUS` 才返回 `freq=5745`。v6 的 `wpa_ctrl_status()` 发的是裸 `STATUS`，wpa-status 回退分支实际不生效。修复：
+
+- `wpa_ctrl_status(ctrl_path, interface)` 发送 `IFNAME=<interface> STATUS`（interface 校验同 Config：非空、≤15、仅字母数字与 `_.-`，否则不碰 socket 直接返回 None）；`hotspot()` 传入 `&interface`。
+- 单测 `wpa_ctrl_status_talks_dgram_protocol` 的 fake server 改为断言请求为 `IFNAME=p2p-wlan0-0 STATUS`，并断言非法接口名被拒绝。
+- 测试：hellocar `--lib` 77/77；ARM spawn-selftest ok。新 hellocar 1,305,860 B sha256 `be34d5a43129af132d257e7f68e46e8330556342ed403fda01fbf9c02a42a8b0`。
+- 为避免覆盖 DSH 正在使用的第六版包，公开仓改用新文件名 `hicar/er6-hellocar-m3-20261220.tar.gz`（v6 的 `...20261219.tar.gz` 保留不动）。
