@@ -41,11 +41,19 @@ fn safe_failure(value:&str)->&'static str{
         "sdp_timeout"=>"sdp_timeout","sdp_failed"=>"sdp_failed","sdp_service"=>"sdp_service","sdp_output"=>"sdp_output",
         "sdp_error"=>"sdp_error","rfcomm_connect"=>"rfcomm_connect","rfcomm_timeout"=>"rfcomm_timeout","business_connect"=>"business_connect",
         "authentication_timeout"=>"authentication_timeout",
+        // Owner-side JSON stream/parse errors (static text from json::Stream / json::parse).
         "expected JSON object"=>"auth_not_json_object","invalid strict JSON"=>"auth_invalid_json",
         "JSON exceeds limit"|"JSON size outside limit"=>"auth_json_limit",
         "JSON nesting exceeds limit"|"invalid JSON nesting"=>"auth_json_nesting",
         "invalid UTF-8"=>"auth_invalid_utf8","JSON stream requires reset"=>"auth_json_reset",
         "incomplete or failed JSON stream"=>"auth_json_incomplete",
+        // Worker-side auth classification tokens (session::failure_code).
+        "auth_sequence"=>"auth_sequence","auth_operation"=>"auth_operation",
+        "auth_envelope_metadata"=>"auth_envelope_metadata","auth_envelope_not_object"=>"auth_envelope_not_object",
+        "auth_data_type"=>"auth_data_type","auth_body_not_object"=>"auth_body_not_object",
+        "auth_invalid_json"=>"auth_invalid_json","auth_json_limit"=>"auth_json_limit",
+        "auth_before_identity"=>"auth_before_identity","auth_native_response"=>"auth_native_response",
+        "auth_native_text"=>"auth_native_text",
         "private worker reply timeout"=>"worker_timeout","private worker reply unavailable"=>"worker_closed",
         "private worker reply truncated"=>"worker_truncated","private response exceeds limit"=>"worker_oversize",
         "private worker send failed"=>"worker_send",_=>"protocol_error",
@@ -569,6 +577,11 @@ impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
     #[test]fn pairing_diagnostics_never_export_unrecognized_private_errors(){
         for secret in ["123456","my private envelope", "auth_failed\nPIN=123456"]{assert_eq!(safe_failure(secret),"protocol_error");}
         for code in ["auth_failed","auth_identity","auth_parameters","sdp_service","rfcomm_timeout"]{assert_eq!(safe_failure(code),code);}
+        // Every auth token the session worker can return must survive the owner mapping.
+        for error in ["invalid auth sequence","invalid auth operation","unsupported auth envelope metadata","auth envelope must be an object","auth data must be JSON text","auth body must be object","invalid strict JSON","JSON size outside limit","authentication before identity","invalid native response","invalid native text","HiChain authentication failed","private packet 123456"]{
+            let code=crate::hicar::session::failure_code("auth",error);
+            assert_eq!(safe_failure(code),code);
+        }
     }
     #[test]fn log_lines_redact_macs_and_bluez_device_paths(){
         let line=json!({"event":"target_selected","address":"AA:BB:CC:DD:EE:FF","path":"/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF","note":"ok"}).to_string();

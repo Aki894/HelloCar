@@ -12,6 +12,19 @@ pub(super) fn failure_code(op:&str,error:&str)->&'static str{
         "HiChain authentication failed"=>"auth_failed",
         "HiChain instance initialization failed"=>"auth_identity",
         "stale authentication session"|"business authentication already active"=>"auth_generation",
+        // Auth envelope/JSON classification: static protocol errors only, so the owner log
+        // can tell a rejected envelope from a malformed one without carrying packet text.
+        "invalid auth sequence"=>"auth_sequence",
+        "invalid auth operation"=>"auth_operation",
+        "unsupported auth envelope metadata"=>"auth_envelope_metadata",
+        "auth envelope must be an object"=>"auth_envelope_not_object",
+        "auth data must be JSON text"=>"auth_data_type",
+        "auth body must be object"=>"auth_body_not_object",
+        "invalid strict JSON" if op=="auth"=>"auth_invalid_json",
+        "JSON size outside limit" if op=="auth"=>"auth_json_limit",
+        "authentication before identity"=>"auth_before_identity",
+        "invalid native response"=>"auth_native_response",
+        "invalid native text"=>"auth_native_text",
         "native parameter length outside limit"|"invalid PIN or auth role"|"invalid STS key length"|"invalid native callback"=>"auth_parameters",
         _ if op=="auth"=>"auth_envelope",
         _ if op=="nearby"=>"nearby_negotiation",
@@ -302,6 +315,20 @@ pub fn differential(v:&Value)->Result<Value>{
         assert_eq!(failure_code("auth","private packet 123456"),"auth_envelope");
         assert_eq!(failure_code("nearby","private packet 123456"),"nearby_negotiation");
         assert_eq!(failure_code("unknown","private packet 123456"),"private_worker_rejected");
+        assert_eq!(failure_code("auth","invalid auth sequence"),"auth_sequence");
+        assert_eq!(failure_code("auth","invalid auth operation"),"auth_operation");
+        assert_eq!(failure_code("auth","unsupported auth envelope metadata"),"auth_envelope_metadata");
+        assert_eq!(failure_code("auth","auth envelope must be an object"),"auth_envelope_not_object");
+        assert_eq!(failure_code("auth","auth data must be JSON text"),"auth_data_type");
+        assert_eq!(failure_code("auth","auth body must be object"),"auth_body_not_object");
+        assert_eq!(failure_code("auth","invalid strict JSON"),"auth_invalid_json");
+        assert_eq!(failure_code("auth","JSON size outside limit"),"auth_json_limit");
+        assert_eq!(failure_code("auth","authentication before identity"),"auth_before_identity");
+        assert_eq!(failure_code("auth","invalid native response"),"auth_native_response");
+        assert_eq!(failure_code("auth","invalid native text"),"auth_native_text");
+        // Generic JSON errors stay in the op-specific fallback outside auth.
+        assert_eq!(failure_code("nearby","invalid strict JSON"),"nearby_negotiation");
+        assert_eq!(failure_code("unknown","JSON size outside limit"),"private_worker_rejected");
     }
     fn offer()->Offer{Offer::parse(&value!({"ssid":"HelloCar","bssid":"02:00:00:00:00:01","password":"12345678","owner_ip":"192.168.49.1","client_ip":"192.168.49.2","frequency":5745,"port":4005})).unwrap()}
     #[test]fn authentication_gates_credentials_and_generation_reset(){

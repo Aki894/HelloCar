@@ -222,3 +222,12 @@ v8/v9 实车验证中，bluetoothd 启动时适配器 Alias 为默认 `BlueZ 5.6
 - 测试：hellocar `--lib` 78/78；backend harness PASS；ARMv7 qemu `spawn-selftest` ok（3 worker）；{{SECRET_m3tbaivb}}（10/10，含 foreign tty/残留进程/恢复校验）。
 
 Artifacts: armv7 hellocar 1,338,628 B sha256 `3a305569c5904db3c67650dfafe3aefffd60502b147b30222a74433b1cd46e2c`；hicar-consumer 不变（669,268 B sha256 `824a7cfd…`）。包文件名 `hicar/er6-hellocar-m3-20261220d.tar.gz`。
+
+## 2026-12-20 审查修复（问题 1/2；仅电脑端，未构建新包）
+
+对 v8–v10 未复审改动的静态审查发现两项中等问题，本轮修复：
+
+- **问题 1：频率回退不再覆盖已知读数**（`src/hicar/radio.rs`）：新增纯函数 `resolve_hotspot_freq(reading, env_freq, env_channel)`。按 iw info → iwconfig → iw link → wpa_supplicant STATUS 顺序取**第一个明确读数**并视为权威：读数不在 4900–5900 MHz 时直接失败（`hotspot frequency <MHz> from <source> is not 5 GHz` → `stage:network_ready:hotspot_not_5ghz`），不再被 env 或默认 149/5745 覆盖；只有没有任何来源报告频率时才使用 `HELLOCAR_AP_FREQ`/`HELLOCAR_AP_CHANNEL`（显式值无效或非 5 GHz 时报错 → `ap_frequency_override_invalid`，不再静默回退），最后才是 default-149。失败时 `[radio]` 日志保留具体数值与来源。本车行为不变（wpa-status 读数 5745）。
+- **问题 2：worker 侧 auth 失败原因细分**（`src/hicar/session.rs`、`src/hicar/backend.rs`）：`failure_code` 增加静态信封/JSON 分类 `auth_sequence`、`auth_operation`、`auth_envelope_metadata`、`auth_envelope_not_object`、`auth_data_type`、`auth_body_not_object`、`auth_invalid_json`、`auth_json_limit`、`auth_before_identity`、`auth_native_response`、`auth_native_text`（两个通用 JSON 错误仅在 `op=="auth"` 时归类）；owner `safe_failure` 接受这些 token，`auth_worker_error.reason` / `auth_parse_stopped.reason` 不再一律 `auth_envelope`。
+- 更正审查结论：`safe_failure` 里 `auth_not_json_object` 等原始字符串条目不是死代码——owner 侧 `step_channels` 会把 `json::Stream`/`json::parse` 的静态错误送入 `safe_failure` 并以 `auth_parse_stopped.reason` 输出；缺口只在 worker 侧信封错误被 `failure_code` 压成 `auth_envelope`。
+- 测试：新增 `hotspot_frequency_never_replaces_a_reported_reading`；`failure_code`/`safe_failure` 单测扩展（含 worker token ↔ owner 映射一致性断言）。hellocar `--lib` 79/79、backend harness PASS（home-ai，stable 1.100.1；固定工具链 1.90.0 在该机未安装）。未做 ARM 交叉编译与 qemu，未构建新包。

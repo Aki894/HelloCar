@@ -120,6 +120,32 @@ fn parse_wpa_status(text:&str)->(Option<u32>,Option<String>){
 fn channel_to_freq(ch:u32)->Option<u32>{
     Some(match ch{36=>5180,40=>5200,44=>5220,48=>5240,52=>5260,56=>5280,60=>5300,64=>5320,100=>5500,104=>5520,108=>5540,112=>5560,116=>5580,120=>5600,124=>5620,128=>5640,132=>5660,136=>5680,140=>5700,149=>5745,153=>5765,157=>5785,161=>5805,165=>5825,_=>return None})
 }
+/// Decide the advertised hotspot frequency from what the read-only sources
+/// reported. `reading` is the first explicit reading (source, MHz): it is
+/// authoritative and is never replaced by a later source, an env override or
+/// the default, so a hotspot known to be on 2.4 GHz fails instead of being
+/// advertised as 5745 MHz. Without any reading an explicit `HELLOCAR_AP_FREQ`
+/// (MHz) or `HELLOCAR_AP_CHANNEL` (5 GHz channel) override is honoured or
+/// rejected; only when nothing is known does the 149/5745 last resort apply.
+fn resolve_hotspot_freq(reading:Option<(&'static str,u32)>,env_freq:Option<&str>,env_channel:Option<&str>)->Result<(u32,&'static str)>{
+    if let Some((source,f))=reading{
+        if !(4900..=5900).contains(&f){return Err(format!("hotspot frequency {f} MHz from {source} is not 5 GHz"));}
+        return Ok((f,source));
+    }
+    let env_freq=env_freq.map(str::trim).filter(|v|!v.is_empty());
+    let env_channel=env_channel.map(str::trim).filter(|v|!v.is_empty());
+    if let Some(v)=env_freq{
+        let f=v.parse::<u32>().map_err(|_|format!("HELLOCAR_AP_FREQ {v} is not a frequency in MHz"))?;
+        if !(4900..=5900).contains(&f){return Err(format!("HELLOCAR_AP_FREQ {f} MHz is not 5 GHz"));}
+        return Ok((f,"env-freq"));
+    }
+    if let Some(v)=env_channel{
+        let ch=v.parse::<u32>().map_err(|_|format!("HELLOCAR_AP_CHANNEL {v} is not a channel number"))?;
+        let f=channel_to_freq(ch).ok_or_else(||format!("HELLOCAR_AP_CHANNEL {ch} is not a 5 GHz channel"))?;
+        return Ok((f,"env-channel"));
+    }
+    Ok((channel_to_freq(149).unwrap_or(5745),"default-149"))
+}
 /// One-shot wpa_supplicant control-interface request over an AF_UNIX SOCK_DGRAM socket
 /// (Android/vendor wpa_ctrl protocol: bind a local path, connect to the ctrl socket,
 /// send `IFNAME=<interface> STATUS`, read the reply; skip unsolicited '<...' messages).
@@ -225,6 +251,8 @@ fn prepare_failure(error:&str)->(&'static str,&'static str){
         "cannot inspect management connections"=>("network_ready","ssh_check_failed"),
         "wireless interface required"=>("network_ready","wireless_interface_missing"),
         e if e.starts_with("interface ")&&e.ends_with("is not an AP/P2P-GO hotspot")=>("network_ready","hotspot_interface_invalid"),
+        e if e.starts_with("hotspot frequency ")&&e.ends_with("is not 5 GHz")=>("network_ready","hotspot_not_5ghz"),
+        e if e.starts_with("HELLOCAR_AP_FREQ ")||e.starts_with("HELLOCAR_AP_CHANNEL ")=>("network_ready","ap_frequency_override_invalid"),
         _=>("bluetooth_ready","adapter_or_bus_unavailable"),
     }
 }
@@ -524,34 +552,33 @@ impl Radio{
         }
         if iftype!="P2P-GO"&&iftype!="AP"{return Err(format!("interface {interface} is not an AP/P2P-GO hotspot"));}
         // 2026-12-20 on-car finding: the vendor \`iw dev <if> info\` has no channel line for the
-        // P2P-GO interface (wpa_supplicant owns it). Fall back through other read-only sources
-        // before failing: iwconfig, iw link, wpa_supplicant STATUS over its DGRAM control
-        // socket, explicit env overrides, then the 5 GHz default channel 149 (5745 MHz, the
-        // same last-resort the author's bridge uses) with a log line naming the source.
-        let mut freq_source="iw-info";
-        if !(4900..=5900).contains(&freq){
-            if let Ok(out)=command("iwconfig",&[&interface]){if let Some(f)=parse_iwconfig_freq(&String::from_utf8_lossy(&out)){freq=f;freq_source="iwconfig";}}
+        // P2P-GO interface (wpa_supplicant owns it). Read-only sources are tried in order
+        // (iw info, iwconfig, iw link, wpa_supplicant STATUS over its DGRAM control socket)
+        // until one reports the operating frequency. The first explicit reading is
+        // authoritative: env overrides and the 5 GHz default channel 149 (5745 MHz, the same
+        // last-resort the author's bridge uses) apply only when no source reported anything,
+        // so a hotspot known to be off 5 GHz fails instead of being advertised as 5745 MHz.
+        let mut reading:Option<(&'static str,u32)>=if freq>0{Some(("iw-info",freq))}else{None};
+        if reading.is_none(){
+            if let Ok(out)=command("iwconfig",&[&interface]){if let Some(f)=parse_iwconfig_freq(&String::from_utf8_lossy(&out)){reading=Some(("iwconfig",f));}}
         }
-        if !(4900..=5900).contains(&freq){
-            if let Ok(out)=command("iw",&["dev",&interface,"link"]){if let Some(f)=parse_iw_link_freq(&String::from_utf8_lossy(&out)){freq=f;freq_source="iw-link";}}
+        if reading.is_none(){
+            if let Ok(out)=command("iw",&["dev",&interface,"link"]){if let Some(f)=parse_iw_link_freq(&String::from_utf8_lossy(&out)){reading=Some(("iw-link",f));}}
         }
-        if !(4900..=5900).contains(&freq)||ssid.is_empty(){
+        if reading.is_none()||ssid.is_empty(){
             let ctrl=std::env::var("HELLOCAR_WPA_CTRL").unwrap_or_else(|_|"/keyinfo/misc/wifi/wpa_ctrl".into());
             let status=wpa_ctrl_status(&ctrl,&interface).unwrap_or_default();
             let (f,s)=parse_wpa_status(&status);
-            if !(4900..=5900).contains(&freq){if let Some(f)=f{freq=f;freq_source="wpa-status";}}
+            if reading.is_none(){if let Some(f)=f{reading=Some(("wpa-status",f));}}
             if ssid.is_empty(){if let Some(s)=s{ssid=s;}}
         }
-        if !(4900..=5900).contains(&freq){
-            if let Some(f)=std::env::var("HELLOCAR_AP_FREQ").ok().and_then(|v|v.trim().parse::<u32>().ok()){if (4900..=5900).contains(&f){freq=f;freq_source="env-freq";}}
-        }
-        if !(4900..=5900).contains(&freq){
-            let env_ch=std::env::var("HELLOCAR_AP_CHANNEL").ok().and_then(|v|v.trim().parse::<u32>().ok());
-            let ch=env_ch.unwrap_or(149);
-            if let Some(f)=channel_to_freq(ch){if (4900..=5900).contains(&f){freq=f;freq_source=if env_ch.is_some(){"env-channel"}else{"default-149"};}}
-        }
         if ssid.is_empty(){return Err("hotspot ssid unavailable".into());}
-        if !(4900..=5900).contains(&freq){return Err("hotspot frequency unavailable or not 5 GHz".into());}
+        let env_freq=std::env::var("HELLOCAR_AP_FREQ").ok();
+        let env_channel=std::env::var("HELLOCAR_AP_CHANNEL").ok();
+        let (freq,freq_source)=match resolve_hotspot_freq(reading,env_freq.as_deref(),env_channel.as_deref()){
+            Ok(resolved)=>resolved,
+            Err(error)=>{eprintln!("[radio] {error}");return Err(error);}
+        };
         eprintln!("[radio] hotspot frequency {freq} MHz (source={freq_source})");
         let bssid=std::fs::read_to_string(Path::new("/sys/class/net").join(&interface).join("address")).map_err(|_|"cannot read hotspot address")?;let bssid=mac(bssid.trim())?;
         let mut owner=None;
@@ -867,6 +894,25 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
         assert_eq!(prepare_failure("invalid hotspot client address"),("network_ready","hotspot_client_ip_invalid"));
         assert_eq!(prepare_failure("interface p2p-wlan0-0 is not an AP/P2P-GO hotspot"),("network_ready","hotspot_interface_invalid"));
         assert_eq!(prepare_failure("cannot connect system D-Bus"),("bluetooth_ready","adapter_or_bus_unavailable"));
+    }
+    #[test]fn hotspot_frequency_never_replaces_a_reported_reading(){
+        assert_eq!(resolve_hotspot_freq(Some(("wpa-status",5745)),None,None),Ok((5745,"wpa-status")));
+        // A reported reading wins over env overrides and the default.
+        assert_eq!(resolve_hotspot_freq(Some(("iw-info",5745)),Some("2412"),Some("6")),Ok((5745,"iw-info")));
+        // A known non-5 GHz reading fails instead of being advertised as 5745 MHz.
+        assert_eq!(resolve_hotspot_freq(Some(("wpa-status",2437)),None,None),Err("hotspot frequency 2437 MHz from wpa-status is not 5 GHz".to_string()));
+        assert_eq!(resolve_hotspot_freq(Some(("iw-info",2412)),Some("5745"),None),Err("hotspot frequency 2412 MHz from iw-info is not 5 GHz".to_string()));
+        // No reading: explicit overrides are honoured or rejected, never silently replaced.
+        assert_eq!(resolve_hotspot_freq(None,Some("5745"),None),Ok((5745,"env-freq")));
+        assert_eq!(resolve_hotspot_freq(None,None,Some(" 149 ")),Ok((5745,"env-channel")));
+        assert_eq!(resolve_hotspot_freq(None,Some(""),Some("36")),Ok((5180,"env-channel")));
+        assert_eq!(resolve_hotspot_freq(None,Some("2412"),None),Err("HELLOCAR_AP_FREQ 2412 MHz is not 5 GHz".to_string()));
+        assert_eq!(resolve_hotspot_freq(None,Some("abc"),None),Err("HELLOCAR_AP_FREQ abc is not a frequency in MHz".to_string()));
+        assert_eq!(resolve_hotspot_freq(None,None,Some("6")),Err("HELLOCAR_AP_CHANNEL 6 is not a 5 GHz channel".to_string()));
+        assert_eq!(resolve_hotspot_freq(None,None,None),Ok((5745,"default-149")));
+        assert_eq!(prepare_failure("hotspot frequency 2437 MHz from wpa-status is not 5 GHz"),("network_ready","hotspot_not_5ghz"));
+        assert_eq!(prepare_failure("HELLOCAR_AP_FREQ 2412 MHz is not 5 GHz"),("network_ready","ap_frequency_override_invalid"));
+        assert_eq!(prepare_failure("HELLOCAR_AP_CHANNEL 6 is not a 5 GHz channel"),("network_ready","ap_frequency_override_invalid"));
     }
     #[test]fn hotspot_frequency_fallback_parsers(){
         assert_eq!(parse_iw_channel("149 (5745 MHz), width: 20 MHz, center1: 5745 MHz"),Some(5745));
