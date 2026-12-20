@@ -154,29 +154,54 @@ struct Dlc {
     flow_on: bool,
     pending_tx: Vec<u8>,
     rx_credits_left: u8,
+    /// True when the peer's PN requested/confirmed credit-based flow control
+    /// (convergence layer CBFC). In basic TS 07.10 mode data is not gated by
+    /// credits and no credit bytes are exchanged.
+    credit_mode: bool,
 }
 
 impl Dlc {
     fn new() -> Self {
-        Dlc { established: false, mtu: 666, tx_credits: 0, flow_on: false, pending_tx: Vec::new(), rx_credits_left: 0 }
+        Dlc { established: false, mtu: 666, tx_credits: 0, flow_on: false, pending_tx: Vec::new(), rx_credits_left: 0, credit_mode: false }
     }
+}
+
+/// Maximum number of trace lines retained for `take_trace()`.
+const TRACE_LIMIT: usize = 512;
+
+fn push_trace(s: &mut ServerSession, line: String) {
+    if s.trace.len() >= TRACE_LIMIT {
+        s.trace.drain(..TRACE_LIMIT / 2);
+    }
+    s.trace.push(line);
 }
 
 fn flush_server(s: &mut ServerSession, out: &mut Vec<Vec<u8>>) {
     let cap = s.chunk;
+    let mut notes: Vec<String> = Vec::new();
     for (dlci, dlc) in s.dlcs.iter_mut() {
         if !dlc.established {
             continue;
         }
         // TS 07.10 credit-based flow control: one frame per credit, and no
-        // frame larger than the MTU negotiated in the peer's PN.
+        // frame larger than the MTU negotiated in the peer's PN. In basic
+        // TS 07.10 mode (no CBFC convergence layer) send without credits.
         let chunk = cap.min(dlc.mtu.max(1) as usize);
-        while !dlc.pending_tx.is_empty() && dlc.tx_credits > 0 {
+        while !dlc.pending_tx.is_empty() && (!dlc.credit_mode || dlc.tx_credits > 0) {
             let n = dlc.pending_tx.len().min(chunk);
             let part: Vec<u8> = dlc.pending_tx.drain(..n).collect();
+            if dlc.credit_mode {
+                dlc.tx_credits -= 1;
+            }
+            notes.push(format!(
+                "tx UIH dlci={} len={} credit=none credit_mode={} tx_credits_left={} pending_left={}",
+                dlci, n, dlc.credit_mode, dlc.tx_credits, dlc.pending_tx.len()
+            ));
             out.push(ts0710::uih(*dlci, false, &part, None));
-            dlc.tx_credits -= 1;
         }
+    }
+    for n in notes {
+        push_trace(s, n);
     }
 }
 
@@ -189,6 +214,7 @@ pub struct ServerSession {
     variant: PnVariant,
     chunk: usize,
     bad_frames: u64,
+    trace: Vec<String>,
 }
 
 impl Default for ServerSession {
@@ -206,7 +232,13 @@ impl ServerSession {
             variant: PN_VARIANTS[0],
             chunk: CHUNK,
             bad_frames: 0,
+            trace: Vec::new(),
         }
+    }
+
+    /// Drain concise, payload-free frame/credit trace lines for diagnostics.
+    pub fn take_trace(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.trace)
     }
 
     pub fn set_variant(&mut self, v: PnVariant) {
@@ -247,6 +279,13 @@ impl ServerSession {
             self.bad_frames += 1;
         }
         for f in frames {
+            push_trace(
+                self,
+                format!(
+                    "rx {:?} dlci={} cr={} pf={} len={} credit={:?} accepted={}",
+                    f.kind, f.dlci(), f.cr(), f.p_or_f, f.payload.len(), f.credit, f.accepted()
+                ),
+            );
             if !f.accepted() {
                 self.bad_frames += 1;
                 continue;
@@ -262,6 +301,7 @@ impl ServerSession {
 
     fn handle_frame(&mut self, f: &Frame, out: &mut Vec<Vec<u8>>, events: &mut Vec<Event>) {
         let d = f.dlci();
+        let mut notes: Vec<String> = Vec::new();
         match f.kind {
             Kind::Sabm => {
                 out.push(ts0710::ua_reply(f.address));
@@ -310,57 +350,87 @@ impl ServerSession {
                         self.handle_mcc(&mcc, out);
                     }
                 } else if let Some(dlc) = self.dlcs.get_mut(&d) {
-                    // A credit byte grants us transmit credits (not gated here).
-                    if let Some(c) = f.credit {
-                        dlc.tx_credits = dlc.tx_credits.saturating_add(c as u32);
+                    // A credit byte grants us transmit credits in CBFC mode.
+                    if dlc.credit_mode {
+                        if let Some(c) = f.credit {
+                            dlc.tx_credits = dlc.tx_credits.saturating_add(c as u32);
+                        }
                     }
                     if !f.payload.is_empty() && dlc.established {
-                        if dlc.rx_credits_left > 0 {
+                        if dlc.credit_mode && dlc.rx_credits_left > 0 {
                             dlc.rx_credits_left -= 1;
                         }
                         events.push(Event::Data { dlci: d, data: f.payload.clone() });
-                        if dlc.flow_on && dlc.rx_credits_left < RX_REPLENISH_BELOW {
+                        if dlc.credit_mode && dlc.flow_on && dlc.rx_credits_left < RX_REPLENISH_BELOW {
                             out.push(ts0710::uih(d, false, &[], Some(GRANTED_CREDITS)));
                             dlc.rx_credits_left = dlc.rx_credits_left.saturating_add(GRANTED_CREDITS);
+                            notes.push(format!(
+                                "tx credit dlci={} credit={} rx_credits_left={}",
+                                d, GRANTED_CREDITS, dlc.rx_credits_left
+                            ));
                         }
                     }
                 }
             }
             Kind::Other(_) => {}
         }
+        for n in notes {
+            push_trace(self, n);
+        }
     }
 
     fn handle_mcc(&mut self, m: &Mcc, out: &mut Vec<Vec<u8>>) {
+        let mut notes: Vec<String> = Vec::new();
         match m.mtype {
             0x20 => {
                 // PN
                 if let Some(pn) = parse_pn(&m.data) {
                     let d = pn.dlci;
                     if d != 0 {
-                        let dlc = self.dlcs.entry(d).or_insert_with(Dlc::new);
-                        if pn.mtu > 32 && pn.mtu < 1013 {
-                            dlc.mtu = pn.mtu;
-                        }
-                        if m.is_cmd {
-                            dlc.tx_credits = pn.credits as u32;
-                        } else {
-                            // A PN response grants additional transmit credits.
-                            dlc.tx_credits = dlc.tx_credits.saturating_add(pn.credits as u32);
-                        }
-                        dlc.flow_on = pn.flow != 0;
-                        if m.is_cmd {
-                            let v = self.variant;
-                            let dfield = if v.d { pn.dlci } else { 0 };
-                            let rmtu = if v.mtu != 0 {
-                                v.mtu
-                            } else if pn.mtu != 0 {
-                                pn.mtu
+                        let v = self.variant;
+                        let credit_mode = matches!(pn.flow, 0xf0 | 0xe0);
+                        let note;
+                        {
+                            let dlc = self.dlcs.entry(d).or_insert_with(Dlc::new);
+                            if pn.mtu > 32 && pn.mtu < 1013 {
+                                dlc.mtu = pn.mtu;
+                            }
+                            if m.is_cmd {
+                                dlc.credit_mode = credit_mode;
+                                dlc.tx_credits = if credit_mode { pn.credits as u32 } else { 0 };
+                            } else if dlc.credit_mode {
+                                // A PN response grants additional transmit credits.
+                                dlc.tx_credits = dlc.tx_credits.saturating_add(pn.credits as u32);
+                            }
+                            dlc.flow_on = credit_mode;
+                            note = format!(
+                                "pn {} dlci={} cl=0x{:02x} mtu={} k={} credit_mode={} tx_credits={}",
+                                if m.is_cmd { "cmd" } else { "rsp" }, d, pn.flow, pn.mtu, pn.credits,
+                                dlc.credit_mode, dlc.tx_credits
+                            );
+                            if m.is_cmd {
+                                let dfield = if v.d { pn.dlci } else { 0 };
+                                let rmtu = if v.mtu != 0 {
+                                    v.mtu
+                                } else if pn.mtu != 0 {
+                                    pn.mtu
+                                } else {
+                                    666
+                                };
+                                // TS 07.10 §5.5.3: a responder answers CBFC_I (15)
+                                // with CBFC_R (14) and anything else with 0. Android
+                                // only enables credit flow control when the PN
+                                // response carries CBFC_R (0xE0); echoing 0xF0 made
+                                // it fall back to basic TS 07.10 (no credit renewal).
+                                let rcl = if credit_mode { 0xe0 } else { 0x00 };
+                                let rk = if credit_mode { GRANTED_CREDITS } else { 0 };
+                                let payload = pn_payload(dfield, rcl, pn.ack, rmtu, rk);
+                                out.push(mcc_frame(v.a, false, 0x20, &payload));
+                                dlc.rx_credits_left = rk;
+                                notes.push(format!("{} => rsp cl=0x{:02x} mtu={} k={}", note, rcl, rmtu, rk));
                             } else {
-                                666
-                            };
-                            let payload = pn_payload(dfield, pn.flow, pn.ack, rmtu, GRANTED_CREDITS);
-                            out.push(mcc_frame(v.a, false, 0x20, &payload));
-                            dlc.rx_credits_left = GRANTED_CREDITS;
+                                notes.push(note);
+                            }
                         }
                     }
                 }
@@ -379,6 +449,9 @@ impl ServerSession {
             }
             _ => {}
         }
+        for n in notes {
+            push_trace(self, n);
+        }
     }
 
     /// Close one DLC from our side: drop its state and return the DISC frame
@@ -391,8 +464,16 @@ impl ServerSession {
     /// Queue application data for `dlci`; returns frames to send (empty while
     /// that DLCI is not established yet — data stays buffered per DLCI).
     pub fn send(&mut self, dlci: u8, data: &[u8]) -> Vec<Vec<u8>> {
+        let mut note = None;
         if let Some(dlc) = self.dlcs.get_mut(&dlci) {
             dlc.pending_tx.extend_from_slice(data);
+            note = Some(format!(
+                "queue dlci={} bytes={} pending={} established={} credit_mode={} tx_credits={}",
+                dlci, data.len(), dlc.pending_tx.len(), dlc.established, dlc.credit_mode, dlc.tx_credits
+            ));
+        }
+        if let Some(n) = note {
+            push_trace(self, n);
         }
         let mut out = Vec::new();
         flush_server(self, &mut out);
@@ -557,7 +638,10 @@ impl ClientSession {
             0x20 => {
                 if let Some(pn) = parse_pn(&m.data) {
                     if m.is_cmd {
-                        let payload = pn_payload(pn.dlci, pn.flow, pn.ack, pn.mtu, GRANTED_CREDITS);
+                        let credit_mode = matches!(pn.flow, 0xf0 | 0xe0);
+                        let rcl = if credit_mode { 0xe0 } else { 0x00 };
+                        let rk = if credit_mode { GRANTED_CREDITS } else { 0 };
+                        let payload = pn_payload(pn.dlci, rcl, pn.ack, pn.mtu, rk);
                         out.push(mcc_frame(true, false, 0x20, &payload));
                     } else {
                         if pn.mtu > 0 && pn.mtu <= 1013 {
@@ -774,6 +858,10 @@ mod tests {
         let pn = parse_pn(&m.data).unwrap();
         assert_eq!(pn.dlci, 4);
         assert_eq!(pn.credits, 15);
+        // TS 07.10 §5.5.3 / AOSP PORT_ParNegCnf: the responder must answer
+        // CBFC_I (0xF0) with CBFC_R (0xE0); echoing 0xF0 drops Android to
+        // basic TS 07.10 and silently kills credit renewal.
+        assert_eq!(pn.flow, 0xe0);
         assert!(!server.is_established(4));
 
         // Phone sends SABM on dlci 4 -> UA + MSC command, Established.
@@ -836,6 +924,73 @@ mod tests {
             })
             .collect();
         assert_eq!(sizes, vec![120, 120, 10]);
+    }
+
+    #[test]
+    fn server_ts710_pn_answers_zero_convergence_and_does_not_gate_tx() {
+        let mut server = ServerSession::new();
+        let (o, _) = server.feed(&phone_pn(4, 0x00, 0));
+        assert_eq!(o.len(), 1);
+        let f = ts0710::parse_one(&o[0]).unwrap();
+        let m = parse_mcc(&f.payload).unwrap();
+        let pn = parse_pn(&m.data).unwrap();
+        assert_eq!(pn.flow, 0x00, "TS 07.10 request (cl=0) is answered with cl=0");
+        assert_eq!(pn.credits, 0);
+        let (_, ev) = server.feed(&ts0710::sabm(4, true));
+        assert_eq!(ev, vec![Event::Established { dlci: 4 }]);
+        // Basic TS 07.10: no credit budget, all pending data flows immediately
+        // (still split at the 120-byte chunk limit).
+        let out = server.send(4, &vec![0x55u8; 200]);
+        assert_eq!(out.len(), 2, "120 + 80 bytes without waiting for credits");
+        let sizes: Vec<usize> = out.iter().map(|b| ts0710::parse_one(b).unwrap().payload.len()).collect();
+        assert_eq!(sizes, vec![120, 80]);
+        for b in &out {
+            let f = ts0710::parse_one(b).unwrap();
+            assert!(f.accepted());
+            assert_eq!(f.credit, None);
+        }
+        // No credit replenishment frames in basic mode: 20 inbound frames
+        // produce no outbound credit UIH.
+        let mut replies = Vec::new();
+        for _ in 0..20 {
+            let (o, _) = server.feed(&ts0710::uih(4, true, b"x", None));
+            replies.extend(o);
+        }
+        assert!(replies.is_empty(), "unexpected credit frame in TS 07.10 mode: {replies:?}");
+    }
+
+    #[test]
+    fn server_credit_replenishes_before_budget_runs_out_and_trace_is_payload_free() {
+        let mut server = ServerSession::new();
+        let (o, _) = server.feed(&phone_pn(4, 0xf0, 2));
+        assert_eq!(o.len(), 1);
+        let (_, _) = server.feed(&ts0710::sabm(4, true));
+        // Only 2 credits: a 300-byte payload yields 2 frames (240 bytes) now,
+        // the rest waits for a credit frame from the peer.
+        let out = server.send(4, &[b'S'; 300]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(server.tx_credits(4), Some(0));
+        let (o, _) = server.feed(&ts0710::uih(4, true, b"", Some(5)));
+        assert_eq!(o.len(), 1);
+        let f = ts0710::parse_one(&o[0]).unwrap();
+        assert_eq!(f.payload.len(), 60);
+        // Sending 11 inbound data frames drives rx_credits_left from 15 to 4,
+        // which must emit one replenishment UIH with credit 15.
+        let mut replenished = Vec::new();
+        for _ in 0..11 {
+            let (o, _) = server.feed(&ts0710::uih(4, true, b"d", None));
+            replenished.extend(o);
+        }
+        assert_eq!(replenished.len(), 1);
+        let r = ts0710::parse_one(&replenished[0]).unwrap();
+        assert!(r.accepted() && r.p_or_f);
+        assert_eq!(r.credit, Some(15));
+        let trace = server.take_trace();
+        assert!(trace.iter().any(|l| l.contains("pn cmd dlci=4 cl=0xf0") && l.contains("rsp cl=0xe0")));
+        assert!(trace.iter().any(|l| l.starts_with("tx credit dlci=4 credit=15")));
+        assert!(trace.iter().any(|l| l.starts_with("rx Uih dlci=4")));
+        // Trace lines never contain payload bytes.
+        assert!(!trace.iter().any(|l| l.contains("SSSS")));
     }
 
     #[test]

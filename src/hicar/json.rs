@@ -57,6 +57,40 @@ impl Stream {
         if result.is_err(){self.failed=true;self.buffer.clear();}result
     }
     pub fn finish(&self)->Result<()>{if self.failed||!self.buffer.is_empty(){Err("incomplete or failed JSON stream".into())}else{Ok(())}}
+    /// Bytes held back waiting for a complete top-level object.
+    pub fn pending_len(&self)->usize{self.buffer.len()}
+    pub fn failed(&self)->bool{self.failed}
+}
+
+/// Payload-free numeric summary of an auth envelope for diagnostics. Text
+/// values (device IDs, trace IDs, data strings) are never included.
+pub fn envelope_summary(v:&serde_json::Value)->serde_json::Value{
+    let mut out=serde_json::Map::new();
+    if let Some(n)=v.get("oper_type").and_then(serde_json::Value::as_u64){out.insert("oper_type".into(),n.into());}
+    if let Some(s)=v.get("version").and_then(serde_json::Value::as_str){out.insert("version_len".into(),(s.len() as u64).into());}
+    if let Some(d)=v.get("discover_type"){out.insert("discover_type_is_number".into(),d.as_u64().is_some().into());}
+    match v.get("data"){
+        Some(serde_json::Value::String(s))=>{
+            out.insert("data_len".into(),(s.len() as u64).into());
+            match serde_json::from_str::<serde_json::Value>(s){
+                Ok(inner)=>{
+                    out.insert("inner_json".into(),true.into());
+                    out.insert("inner_object".into(),inner.is_object().into());
+                    if let Some(m)=inner.get("message").and_then(|m|m.as_u64().or_else(||m.as_str().and_then(|s|s.parse::<u64>().ok()))){out.insert("message".into(),m.into());}
+                    if let Some(p)=inner.get("payload").and_then(serde_json::Value::as_object){out.insert("payload_keys".into(),(p.len() as u64).into());}
+                }
+                Err(_)=>{out.insert("inner_json".into(),false.into());}
+            }
+        }
+        Some(other)=>{
+            let kind=match other{
+                serde_json::Value::Null=>"null",serde_json::Value::Bool(_)=>"bool",serde_json::Value::Number(_)=>"number",
+                serde_json::Value::Array(_)=>"array",serde_json::Value::Object(_)=>"object",_=>"other"};
+            out.insert("data_type".into(),kind.into());
+        }
+        None=>{}
+    }
+    serde_json::Value::Object(out)
 }
 
 pub fn envelope(data:&[u8],identity_seen:bool)->Result<(u64,Value)> {
@@ -103,5 +137,19 @@ pub fn envelope(data:&[u8],identity_seen:bool)->Result<(u64,Value)> {
             "data":serde_json::json!({"deviceId":"synthetic-peer","usb_connection":false,"has_pin":false}).to_string()});
         assert_eq!(envelope(request.to_string().as_bytes(),false).unwrap().0,1);
         let mut bad=request;bad["version"]=true.into();assert!(envelope(bad.to_string().as_bytes(),false).is_err());
+    }
+    #[test]fn envelope_summary_is_payload_free(){
+        let request=serde_json::json!({"version":"14.2.0.400","oper_type":3,"trace_id":"TRACE-SECRET-123",
+            "data":serde_json::json!({"message":17,"payload":{"pin":"654321"}}).to_string()});
+        let s=envelope_summary(&request);let text=s.to_string();
+        assert_eq!(s["oper_type"],3);assert_eq!(s["version_len"],10);assert_eq!(s["message"],17);
+        assert_eq!(s["payload_keys"],1);assert_eq!(s["inner_object"],true);
+        assert!(!text.contains("TRACE-SECRET")&&!text.contains("654321"));
+        let bad=envelope_summary(&serde_json::json!({"oper_type":3,"data":"not json"}));
+        assert_eq!(bad["inner_json"],false);assert!(bad.get("message").is_none());
+        let mut stream=Stream::new();assert_eq!(stream.pending_len(),0);
+        let (head,tail)=b"{\"a\":1}{\"b\":2}".split_at(4);
+        assert!(stream.feed(head).unwrap().is_empty());assert_eq!(stream.pending_len(),4);
+        assert_eq!(stream.feed(tail).unwrap().len(),2);assert_eq!(stream.pending_len(),0);assert!(!stream.failed());
     }
 }

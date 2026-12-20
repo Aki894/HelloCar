@@ -338,7 +338,9 @@ fn rfcomm_loop(listener: OwnedFd, channel: u8, stop: Arc<AtomicBool>, tx: mpsc::
                 let _ = thread::Builder::new()
                     .name("rfcomm-conn".into())
                     .spawn(move || {
-                        let _ = conn_worker(conn, address, channel, tx);
+                        if let Err(e) = conn_worker(conn, address, channel, tx) {
+                            eprintln!("[rfcomm] connection ended: {e}");
+                        }
                     });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -376,6 +378,9 @@ fn conn_worker(
                     Ok(n) => {
                         let bad_before = sess.bad_frames();
                         let (out, events) = sess.feed(&buf[..n]);
+                        for line in sess.take_trace() {
+                            eprintln!("[rfcomm] {line}");
+                        }
                         if sess.bad_frames() != bad_before {
                             eprintln!(
                                 "[rfcomm] dropped {} frame(s) with bad FCS/structure (total {})",
@@ -444,7 +449,13 @@ fn conn_worker(
                 let mut s: &UnixStream = b;
                 match s.read(&mut buf) {
                     Ok(0) => closed.push(*dlci), // backend closed its end
-                    Ok(n) => pending.extend(sess.send(*dlci, &buf[..n])),
+                    Ok(n) => {
+                        let out = sess.send(*dlci, &buf[..n]);
+                        for line in sess.take_trace() {
+                            eprintln!("[rfcomm] {line}");
+                        }
+                        pending.extend(out);
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(_) => closed.push(*dlci),
                 }

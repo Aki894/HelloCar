@@ -40,11 +40,35 @@ fn safe_failure(value:&str)->&'static str{
         "business_no_control"=>"business_no_control","business_unavailable"=>"business_unavailable",
         "sdp_timeout"=>"sdp_timeout","sdp_failed"=>"sdp_failed","sdp_service"=>"sdp_service","sdp_output"=>"sdp_output",
         "sdp_error"=>"sdp_error","rfcomm_connect"=>"rfcomm_connect","rfcomm_timeout"=>"rfcomm_timeout","business_connect"=>"business_connect",
-        "authentication_timeout"=>"authentication_timeout",_=>"protocol_error",
+        "authentication_timeout"=>"authentication_timeout",
+        "expected JSON object"=>"auth_not_json_object","invalid strict JSON"=>"auth_invalid_json",
+        "JSON exceeds limit"|"JSON size outside limit"=>"auth_json_limit",
+        "JSON nesting exceeds limit"|"invalid JSON nesting"=>"auth_json_nesting",
+        "invalid UTF-8"=>"auth_invalid_utf8","JSON stream requires reset"=>"auth_json_reset",
+        "incomplete or failed JSON stream"=>"auth_json_incomplete",
+        "private worker reply timeout"=>"worker_timeout","private worker reply unavailable"=>"worker_closed",
+        "private worker reply truncated"=>"worker_truncated","private response exceeds limit"=>"worker_oversize",
+        "private worker send failed"=>"worker_send",_=>"protocol_error",
     }
 }
 fn authentication_timeout(pairing:bool,pair_seconds:u64)->Duration{
     Duration::from_secs(if pairing{pair_seconds.clamp(5,120)}else{30})
+}
+/// Numeric-only auth step summary: operation/message/native result/timing
+/// and reply sizes. Never includes envelope text, device IDs, PINs or keys.
+fn auth_step(epoch:u64,result:&Value)->Value{
+    let meta=&result["metadata"];
+    let mut step=json!({"event":"auth_step","session_epoch":epoch,"authenticated":meta["key_ready"]==true});
+    for (dst,src) in [("operation","operation"),("message","message"),("native_ms","native_ms"),("replies","replies"),("peer_id_bytes","peer_id_bytes"),("inner_bytes","inner_bytes"),("envelope_bytes","envelope_bytes")]{
+        if let Some(n)=meta[src].as_u64(){step[dst]=n.into();}
+    }
+    if let Some(n)=meta["native_code"].as_i64(){step["native_code"]=n.into();}
+    if let Some(v)=meta["results"].as_array(){if v.len()<=16&&v.iter().all(Value::is_i64){step["results"]=Value::Array(v.clone());}}
+    if meta["backend"].as_str()==Some("hichain"){step["backend"]="hichain".into();}
+    if meta["pin_required"]==true{step["pin_required"]=true.into();}
+    if let Some(reply)=result["reply"].as_str(){step["reply_bytes"]=(reply.len()/2).into();}
+    if let Some(n)=meta["reply_bytes"].as_u64(){step["reply_bytes"]=n.into();}
+    step
 }
 fn authentication_progress(epoch:u64,metadata:&Value)->Value{
     let mut progress=json!({"event":"authentication_progress","session_epoch":epoch,"authenticated":metadata["key_ready"]==true});
@@ -251,10 +275,11 @@ impl Rpc{
     fn new(name:&str,inherited:Option<i32>,limit:usize)->Result<Self>{let (fd,child)=if let Some(fd)=inherited{validate_fd(fd,libc::SOCK_STREAM)?;(unsafe{OwnedFd::from_raw_fd(fd)},None)}else{let (fd,child)=spawn(name,libc::SOCK_STREAM)?;(fd,Some(child))};
         let socket=UnixStream::from(fd);socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(|_|"worker read timeout unavailable")?;socket.set_write_timeout(Some(Duration::from_secs(2))).map_err(|_|"worker write timeout unavailable")?;Ok(Self{socket,child,limit})}
     fn call(&mut self,v:&Value)->Result<Value>{
-        self.socket.set_read_timeout(Some(Duration::from_secs(if v["op"]=="set-video"{6}else{2}))).map_err(|_|"worker deadline unavailable")?;
+        let secs=if v["op"]=="set-video"{6}else if v["op"]=="auth"{5}else{2};
+        self.socket.set_read_timeout(Some(Duration::from_secs(secs))).map_err(|_|"worker deadline unavailable")?;
         let mut data=serde_json::to_vec(v).map_err(|_|"private request serialization failed")?;if data.is_empty()||data.len()>self.limit{return Err("private request exceeds limit".into());}
         let sent=self.socket.write_all(&(data.len() as u32).to_be_bytes()).and_then(|_|self.socket.write_all(&data));wipe(&mut data);sent.map_err(|_|"private worker send failed")?;
-        let mut length=[0;4];self.socket.read_exact(&mut length).map_err(|_|"private worker reply unavailable")?;let n=u32::from_be_bytes(length) as usize;if n==0||n>self.limit{return Err("private response exceeds limit".into());}
+        let mut length=[0;4];self.socket.read_exact(&mut length).map_err(|e|if matches!(e.kind(),ErrorKind::WouldBlock|ErrorKind::TimedOut){"private worker reply timeout"}else{"private worker reply unavailable"})?;let n=u32::from_be_bytes(length) as usize;if n==0||n>self.limit{return Err("private response exceeds limit".into());}
         let mut data=vec![0;n];self.socket.read_exact(&mut data).map_err(|_|"private worker reply truncated")?;let result:Result<Value>=serde_json::from_slice(&data).map_err(|_|"invalid private response".into());wipe(&mut data);let v=result?;if v["ok"]!=true{return Err(safe_failure(v["failure"].as_str().unwrap_or("")).into());}Ok(v)}
     fn close(&mut self){let _=self.call(&json!({"op":"close"}));let _=self.socket.shutdown(std::net::Shutdown::Both);finish(&mut self.child,Duration::from_millis(250));}
 }
@@ -429,8 +454,15 @@ impl Owner{
         if let Some(reply)=result["reply"].as_str(){c.enqueue(Frame{kind:frame.kind,flags:0,options:vec![],payload:unhex(reply)?}.encode(Format::Nearby)?)?;}
         if let Some(commands)=result["pending"].as_array(){for command in commands{c.enqueue(Frame{kind:command[0].as_u64().ok_or("invalid resource command")?.try_into().map_err(|_|"invalid resource command")?,flags:0,options:vec![],payload:unhex(command[1].as_str().ok_or("invalid resource payload")?)?}.encode(Format::Nearby)?)?;}}
     }Ok(())}
-    fn receive_business(&mut self,c:&mut Channel,bytes:&[u8])->Result<()>{for envelope in c.json.feed(bytes)?{
-        let mut result=self.worker.call(&json!({"op":"auth","generation":c.token,"envelope":envelope.to_string()}))?;
+    fn receive_business(&mut self,c:&mut Channel,bytes:&[u8])->Result<()>{
+        emit(json!({"event":"auth_rx_chunk","session_epoch":c.epoch,"bytes":bytes.len()}));
+        for envelope in c.json.feed(bytes)?{
+        emit(json!({"event":"auth_envelope_rx","session_epoch":c.epoch,"summary":strict::envelope_summary(&envelope)}));
+        let mut result=match self.worker.call(&json!({"op":"auth","generation":c.token,"envelope":envelope.to_string()})){
+            Ok(result)=>result,
+            Err(error)=>{let reason=safe_failure(&error);emit(json!({"event":"auth_worker_error","session_epoch":c.epoch,"reason":reason}));return Err(reason.into());}
+        };
+        emit(auth_step(c.epoch,&result));
         println!("{}",authentication_progress(c.epoch,&result["metadata"]));
         if let Some(reply)=result["reply"].as_str(){c.enqueue(unhex(reply)?)?;}
         if result["metadata"]["key_ready"]==true{let decoded=unhex(text(&result,"key")?)?;if !matches!(decoded.len(),16|32){return Err("invalid authenticated key size".into());}wipe(&mut self.key);self.key=decoded;self.authenticated=true;}
@@ -465,7 +497,10 @@ impl Owner{
     fn release_channel(&mut self,c:&mut Channel,failed:bool){
         match c.kind{
             Kind::Nearby=>{let _=self.worker.call(&json!({"op":"close-channel","channel":c.token}));},
-            Kind::Business=>{if failed||!self.authenticated{self.stop_projection();self.auth_close();}},
+            Kind::Business=>{
+                emit(json!({"event":"auth_stream_closed","session_epoch":c.epoch,"failed":failed,"authenticated":self.authenticated,"buffered":c.json.pending_len(),"stream_failed":c.json.failed()}));
+                if failed||!self.authenticated{self.stop_projection();self.auth_close();}
+            },
             Kind::Control|Kind::Sight=>{self.stop_projection();},Kind::Data=>{},
         }
         if let (Some(stream),Some(device))=(&c.radio_stream,&c.device){let _=self.radio.call(json!({"op":"release","stream":stream,"device":device}),Duration::from_secs(1));}

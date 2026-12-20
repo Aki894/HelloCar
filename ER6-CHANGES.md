@@ -184,3 +184,19 @@ DSH v6 预检（issue #1 第 9 条评论）实测：本车 `/keyinfo/misc/wifi/w
 - 单测 `wpa_ctrl_status_talks_dgram_protocol` 的 fake server 改为断言请求为 `IFNAME=p2p-wlan0-0 STATUS`，并断言非法接口名被拒绝。
 - 测试：hellocar `--lib` 77/77；ARM spawn-selftest ok。新 hellocar 1,305,860 B sha256 `be34d5a43129af132d257e7f68e46e8330556342ed403fda01fbf9c02a42a8b0`。
 - 为避免覆盖 DSH 正在使用的第六版包，公开仓改用新文件名 `hicar/er6-hellocar-m3-20261220.tar.gz`（v6 的 `...20261219.tar.gz` 保留不动）。
+
+## 2026-12-20 v8：RFCOMM PN 收敛层修复 + 认证/RFCOMM 全链路诊断日志
+
+v7 实车：BT JustWorks 临时配对成功；失败在 HiChain BIND（手机发 403 字节 passthrough 后 ~10 s 超时 `0x80000002`，车机只记录 `authentication_progress operation=1`，无后续）。电脑端对照 AOSP RFCOMM 源码发现并修复协议缺陷，同时补齐脱敏诊断：
+
+- **PN 响应收敛层字节**（`hicar-rfcomm/src/rfcomm.rs` `ServerSession::handle_mcc`、`ClientSession::handle_mcc`）：请求 `cl=0xF0`（CBFC_I）必须回 `0xE0`（CBFC_R），请求 `cl=0` 回 `0`（TS 07.10 §5.5.3；AOSP `PORT_ParNegCnf` 仅见 `0xE0` 才启用 credit 流控）。v7 原样回显 `0xF0`，Android/HarmonyOS 因此退回 TS 07.10 基本模式：不认我们的 credit 帧、也不补充 TX credit；我们按 PN 给的 k（≤7）每帧 120 B 门控发送，累计约 840 B 后出站静默卡死（op1 / HiChain 回包可能因此被截断或发不出），且 rx 额度 <5 时补发的 credit UIH 会被对端当作无 credit 字节的帧解析而失步。
+- 新增 `credit_mode`：PN 为 CBFC 时按 credit 门控收发并补 credit；TS 07.10 基本模式（cl=0）不门控、不发 credit 帧。
+- **可观测性（不记录 payload/密钥/PIN/MAC）**：
+  - `[rfcomm]`（`user_rfcomm.rs` + `ServerSession::take_trace()`）：每帧 `rx <kind> dlci= cr= pf= len= credit= accepted=`、PN 请求/响应字段（cl/mtu/k/credit_mode/tx_credits）、`queue`、`tx UIH ... tx_credits_left pending_left`、`tx credit`；conn_worker 错误也会打印（以前被 `let _ =` 吞掉）。
+  - backend：`auth_rx_chunk`（每次 business 读取字节数）、`auth_envelope_rx`（仅数值摘要：oper_type/version_len/data_len/message/payload_keys 等）、`auth_step`（operation/message/native_code/native_ms/envelope_bytes/inner_bytes/replies/results/key_ready/reply_bytes）、`auth_worker_error`、`auth_stream_closed`（failed/authenticated/buffered/stream_failed）。
+  - `auth_parse_stopped.reason` 细分：`auth_not_json_object`/`auth_invalid_json`/`auth_json_limit`/`auth_json_nesting`/`auth_invalid_utf8`/`auth_json_reset`/`auth_json_incomplete`；worker RPC 错误分为 `worker_timeout`/`worker_closed`/`worker_truncated`/`worker_oversize`/`worker_send`（`Rpc::call` 读取超时与 EOF 分开；`auth` 读超时 2s→5s）。
+  - session-worker：失败时 stderr 打印 `session_worker_error`（仅静态错误文本，无包内容）；auth metadata 增加 `native_ms`/`envelope_bytes`/`inner_bytes`/`reply_bytes`。
+- 判定：手机侧 `bt_rfcomm: Bad UIH - response` 是 AOSP `rfc_ts_frames.cc` 对 UIH C/R 位的容忍日志（仍返回 `RFC_EVENT_UIH` 处理；AOSP 自己作为 responder 也发 cr=0），不是丢帧原因；对应日志来自我们带 `variant.a=true` 的 MCC 响应帧。
+- 测试：hicar-rfcomm 45/45（新增 TS710 回退、credit 补发/追踪不泄露 payload、PN 响应 cl=0xE0 断言）；hellocar lib 78/78；backend harness PASS；ARMv7 qemu `spawn-selftest` ok（3 worker）。
+
+Artifacts: armv7 hellocar 1,334,532 B sha256 `195336d6385679125f3ece0beda63ad5b017ad54527211e6c91fd6a4612cd82f`；hicar-consumer 不变（669,268 B sha256 `824a7cfd…`）。包文件名 `hicar/er6-hellocar-m3-20261220b.tar.gz`。

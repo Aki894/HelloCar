@@ -200,13 +200,17 @@ pub fn differential(v:&Value)->Result<Value>{
                     Ok(value!({"generation":business.generation}))},
                 "auth"=>{
                     if !auth_open||number(&command,"generation")?!=business.generation{return Err("stale authentication session".into());}
-                    let envelope=text(&command,"envelope")?;let (operation,inner)=json::envelope(envelope.as_bytes(),peer_seen)?;
+                    let envelope=text(&command,"envelope")?;let envelope_bytes=envelope.len();let (operation,inner)=json::envelope(envelope.as_bytes(),peer_seen)?;
                     if operation==1{let peer=text(&inner,"deviceId")?;business.native=Some(Session::new(&runtime,&own,peer,&identity.pin,2)?);peer_seen=true;
                         let details=value!({"deviceId":own,"devicename":identity.name,"has_pin":true,"usb_connection":false,"CONNECT_ABILITY_KEY":"1","CAR_MODE_ID":model});
                         let reply=value!({"version":"A_0","discover_type":1,"oper_type":1,"data":details.to_string(),"usb_connection":false});
-                        return Ok(value!({"reply":hex(reply.to_string().as_bytes()),"metadata":{"operation":1,"peer_id_bytes":peer.len(),"pin_required":true}}));}
+                        let reply_bytes=reply.to_string().len();
+                        return Ok(value!({"reply":hex(reply.to_string().as_bytes()),"metadata":{"operation":1,"peer_id_bytes":peer.len(),"pin_required":true,"envelope_bytes":envelope_bytes,"reply_bytes":reply_bytes}}));}
                     let session=business.native.as_mut().ok_or("authentication before identity")?;
+                    let inner_bytes=inner.to_string().len();
+                    let native_started=std::time::Instant::now();
                     let (code,packets)=session.receive(inner.to_string().as_bytes())?;
+                    let native_ms=native_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     if session.results().contains(&1){return Err("HiChain authentication failed".into());}
                     let mut replies=vec![];for packet in packets {let parsed=json::parse(&packet)?;if !parsed.is_object(){return Err("invalid native response".into());}
                         let p=std::str::from_utf8(&packet).map_err(|_|"invalid native text")?;
@@ -215,7 +219,8 @@ pub fn differential(v:&Value)->Result<Value>{
                     let key_hex=if resource.authenticated{key.as_ref().map(|k|hex(k))}else{None};
                     if let Some(k)=key.as_mut(){wipe(k);}
                     Ok(value!({"reply":if replies.is_empty(){None}else{Some(hex(&replies))},"key":key_hex,
-                        "metadata":{"operation":3,"message":inner.get("message").and_then(Value::as_u64),"backend":"hichain","native_code":code,
+                        "metadata":{"operation":3,"message":inner.get("message").and_then(Value::as_u64),"backend":"hichain","native_code":code,"native_ms":native_ms,
+                        "envelope_bytes":envelope_bytes,"inner_bytes":inner_bytes,
                         "replies":if replies.is_empty(){0}else{1},"results":session.results(),"key_ready":resource.authenticated}}))
                 },
                 "auth-close"=>{if command["generation"].as_u64()==Some(business.generation as u64){
@@ -271,7 +276,10 @@ pub fn differential(v:&Value)->Result<Value>{
                 if op=="auth"&&auth_open&&command["generation"].as_u64()==Some(business.generation as u64){sight=None;control=None;business.close(&mut resource);auth_open=false;peer_seen=false;}
                 if op.starts_with("hisight-")&&sight.as_ref().is_some_and(|(n,_)|command["session"].as_u64()==Some(*n as u64)){sight=None;}
                 if op.starts_with("dmsdp-")&&control.as_ref().is_some_and(|(n,_)|command["session"].as_u64()==Some(*n as u64)){control=None;sight=None;}
-                send(&mut socket,&value!({"ok":false,"error":error,"failure":failure_code(op,&error)}))?;
+                let failure=failure_code(op,&error);
+                // Static protocol error text only (no packet/PIN/key material).
+                eprintln!("{}",value!({"event":"session_worker_error","op":op,"error":error,"failure":failure}));
+                send(&mut socket,&value!({"ok":false,"error":error,"failure":failure}))?;
             }}
         }
         business.close(&mut resource);Ok(())
