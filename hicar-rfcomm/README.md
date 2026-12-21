@@ -33,4 +33,4 @@ cargo test
 
 - Done: protocol logic + unit tests (M1 step 1); conformance fixes from the Codex review (P0-1) applied 2026-12-19; second-round fix: ServerSession/ClientSession TX now honour negotiated credits and MTU (2026-12-19); v8: PN CBFC_R response fix, TS 07.10 fallback, payload-free trace for auth/RFCOMM diagnostics (2026-12-20).
 - Next: wire into a HelloCar fork (replace `radio.rs` RFCOMM/ProfileManager1/sdptool paths with these modules, `hotspot()` → vendor P2P-GO, relax `Offer` validation), cross-compile to `armv7-unknown-linux-gnueabihf`, then M3 on-car pairing/media trial.
-- References: `LF2023/er6play` (fork of banma-er6-linuxplay, author's Perl bridge), `Aki894/HelloCar` (commit fc4eae2), `LF2023/er6-private` (car evidence, private).
+- References: `LF2023/er6play` (fork of banma-er6-linuxplay, author's Perl bridge), `Aki894/HelloCar` (commit fc4eae2).
